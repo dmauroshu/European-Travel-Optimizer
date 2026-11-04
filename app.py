@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from pathlib import Path
+import re
 
 import numpy as np
 import pandas as pd
@@ -28,6 +29,18 @@ SELECTION_EMBEDDINGS_FILE = (
     PROJECT_ROOT
     / "app_data"
     / "selection_embeddings.npy"
+)
+
+ADAPTIVE_MANIFEST_FILE = (
+    PROJECT_ROOT
+    / "app_data"
+    / "adaptive_candidates.csv"
+)
+
+ADAPTIVE_EMBEDDINGS_FILE = (
+    PROJECT_ROOT
+    / "app_data"
+    / "adaptive_candidate_embeddings.npy"
 )
 
 
@@ -62,6 +75,26 @@ def load_selection_embeddings():
     )
 
 
+@st.cache_data
+def load_adaptive_manifest():
+    manifest = pd.read_csv(
+        ADAPTIVE_MANIFEST_FILE
+    ).reset_index(drop=True)
+
+    manifest["adaptive_array_index"] = (
+        np.arange(len(manifest))
+    )
+
+    return manifest
+
+
+@st.cache_resource
+def load_adaptive_embeddings():
+    return np.load(
+        ADAPTIVE_EMBEDDINGS_FILE
+    )
+
+
 if not MANIFEST_FILE.exists():
     st.error(
         "selection_images.csv was not found. "
@@ -76,6 +109,20 @@ if not SELECTION_EMBEDDINGS_FILE.exists():
     )
     st.stop()
 
+if not ADAPTIVE_MANIFEST_FILE.exists():
+    st.error(
+        "adaptive_candidates.csv was not found. "
+        "Run src/build_adaptive_pool.py first."
+    )
+    st.stop()
+
+if not ADAPTIVE_EMBEDDINGS_FILE.exists():
+    st.error(
+        "adaptive_candidate_embeddings.npy was not found. "
+        "Run src/build_adaptive_pool.py first."
+    )
+    st.stop()
+
 
 selection_manifest = (
     load_selection_manifest()
@@ -83,6 +130,14 @@ selection_manifest = (
 
 selection_embeddings = (
     load_selection_embeddings()
+)
+
+adaptive_manifest = (
+    load_adaptive_manifest()
+)
+
+adaptive_embeddings = (
+    load_adaptive_embeddings()
 )
 
 
@@ -104,6 +159,20 @@ if selection_embeddings.shape[0] != 8:
     )
     st.stop()
 
+if len(adaptive_manifest) != adaptive_embeddings.shape[0]:
+    st.error(
+        "The adaptive manifest and adaptive embedding "
+        "array contain different numbers of candidates."
+    )
+    st.stop()
+
+if selection_embeddings.shape[1] != adaptive_embeddings.shape[1]:
+    st.error(
+        "The fixed and adaptive image embeddings have "
+        "different dimensions."
+    )
+    st.stop()
+
 
 # --------------------------------------------------
 # Session-state initialization
@@ -117,6 +186,10 @@ default_session_values = {
     "round_1_vector": None,
     "round_2_vector": None,
     "preliminary_upv": None,
+    "adaptive_candidate_ids": [],
+    "round_3_rankings": {},
+    "round_3_vector": None,
+    "final_upv": None,
 }
 
 for key, default_value in (
@@ -265,6 +338,199 @@ def calculate_cosine_similarities(
     )
 
 
+def cosine_similarity_to_matrix(
+    preference_vector,
+    embedding_matrix,
+):
+    matrix = np.asarray(
+        embedding_matrix,
+        dtype=float,
+    )
+
+    matrix_norms = np.linalg.norm(
+        matrix,
+        axis=1,
+        keepdims=True,
+    )
+
+    normalized_matrix = matrix / np.where(
+        matrix_norms == 0,
+        1,
+        matrix_norms,
+    )
+
+    return (
+        normalized_matrix
+        @ normalize_vector(preference_vector)
+    )
+
+
+def normalized_source_filename(filename):
+    """
+    Return the original image filename after removing a
+    generated prefix such as cluster_02_. This allows the
+    app to recognize the same image even when its copied
+    version was renamed for the interface.
+    """
+    basename = Path(str(filename)).name
+
+    return re.sub(
+        r"^cluster_\d+_",
+        "",
+        basename,
+        flags=re.IGNORECASE,
+    ).lower()
+
+
+def select_adaptive_candidates(
+    preliminary_upv,
+    number_to_select=4,
+):
+    """
+    Choose images similar to the preliminary UPV while
+    preserving variety across clusters and cities.
+    """
+    similarities = cosine_similarity_to_matrix(
+        preliminary_upv,
+        adaptive_embeddings,
+    )
+
+    candidates = adaptive_manifest.copy()
+    candidates["cosine_similarity"] = similarities
+
+    # Build a set containing all eight images already shown
+    # during Rounds 1 and 2. Their interface copies may have
+    # cluster prefixes, so normalize the names before matching.
+    previously_shown_filenames = {
+        normalized_source_filename(asset_path)
+        for asset_path in selection_manifest["asset_path"]
+    }
+
+    candidate_filename_column = (
+        "source_filename"
+        if "source_filename" in candidates.columns
+        else "display_filename"
+    )
+
+    candidates["normalized_source_filename"] = (
+        candidates[candidate_filename_column].apply(
+            normalized_source_filename
+        )
+    )
+
+    candidates = candidates[
+        ~candidates["normalized_source_filename"].isin(
+            previously_shown_filenames
+        )
+    ].copy()
+
+    if len(candidates) < number_to_select:
+        raise ValueError(
+            "Fewer than four unused adaptive images remain "
+            "after excluding images from Rounds 1 and 2."
+        )
+
+    candidates = candidates.sort_values(
+        "cosine_similarity",
+        ascending=False,
+    ).reset_index(drop=True)
+
+    selected_rows = []
+    selected_ids = set()
+    selected_clusters = set()
+    selected_cities = set()
+
+    def add_candidates(
+        require_new_cluster,
+        require_new_city,
+    ):
+        for _, candidate in candidates.iterrows():
+            candidate_id = int(
+                candidate["candidate_id"]
+            )
+            cluster = str(candidate.get("cluster", ""))
+            city = str(candidate.get("city", ""))
+
+            if candidate_id in selected_ids:
+                continue
+
+            if (
+                require_new_cluster
+                and cluster in selected_clusters
+            ):
+                continue
+
+            if (
+                require_new_city
+                and city
+                and city != "nan"
+                and city in selected_cities
+            ):
+                continue
+
+            selected_rows.append(candidate)
+            selected_ids.add(candidate_id)
+            selected_clusters.add(cluster)
+
+            if city and city != "nan":
+                selected_cities.add(city)
+
+            if len(selected_rows) == number_to_select:
+                return True
+
+        return False
+
+    # Start with unique clusters and unique cities.
+    if not add_candidates(True, True):
+        # Relax city uniqueness but preserve cluster variety.
+        if not add_candidates(True, False):
+            # Final fallback: use the highest remaining scores.
+            add_candidates(False, False)
+
+    return [
+        int(row["candidate_id"])
+        for row in selected_rows
+    ]
+
+
+def calculate_adaptive_round_vector(rankings):
+    selected_ids = (
+        st.session_state.adaptive_candidate_ids
+    )
+
+    vectors = []
+    weights = []
+
+    for candidate_id in selected_ids:
+        record = adaptive_manifest[
+            adaptive_manifest["candidate_id"]
+            == candidate_id
+        ].iloc[0]
+
+        rank = int(
+            rankings[str(candidate_id)]
+        )
+
+        array_index = int(
+            record["adaptive_array_index"]
+        )
+
+        vectors.append(
+            adaptive_embeddings[array_index]
+        )
+        weights.append(
+            RANK_TO_WEIGHT[rank]
+        )
+
+    weighted_average = np.average(
+        np.asarray(vectors, dtype=float),
+        axis=0,
+        weights=np.asarray(weights, dtype=float),
+    )
+
+    return normalize_vector(weighted_average)
+
+
 # --------------------------------------------------
 # Interface styling
 # --------------------------------------------------
@@ -339,7 +605,8 @@ progress_labels = {
     1: "Traveler Profile",
     2: "Image Round 1",
     3: "Image Round 2",
-    4: "Preference Profile",
+    4: "Adaptive Round 3",
+    5: "Preference Profile",
 }
 
 with st.sidebar:
@@ -373,7 +640,7 @@ with st.sidebar:
             )
 
     progress_value = (
-        st.session_state.stage / 4
+        st.session_state.stage / 5
     )
 
     st.progress(
@@ -530,6 +797,142 @@ def display_ranking_round(
         return integer_rankings
 
     return None
+
+
+def display_adaptive_ranking_round():
+    selected_ids = (
+        st.session_state.adaptive_candidate_ids
+    )
+
+    selected_images = (
+        adaptive_manifest[
+            adaptive_manifest["candidate_id"]
+            .isin(selected_ids)
+        ]
+        .set_index("candidate_id")
+        .loc[selected_ids]
+        .reset_index()
+    )
+
+    st.write(
+        "These images were selected automatically based "
+        "on your rankings in the first two rounds."
+    )
+
+    st.write(
+        "Rank them from **1 (most appealing)** to "
+        "**4 (least appealing)**."
+    )
+
+    st.caption(
+        "Use each ranking exactly once. This round "
+        "refines your final travel preference vector."
+    )
+
+    rankings = {}
+
+    with st.form("adaptive_round_3_form"):
+        columns = st.columns(4)
+
+        for column, (_, record) in zip(
+            columns,
+            selected_images.iterrows(),
+        ):
+            candidate_id = int(
+                record["candidate_id"]
+            )
+            ranking_key = str(candidate_id)
+            asset_path = (
+                PROJECT_ROOT
+                / record["image_path"]
+            )
+
+            saved_rank = (
+                st.session_state.round_3_rankings.get(
+                    ranking_key
+                )
+            )
+
+            options = [
+                "Choose a rank",
+                1,
+                2,
+                3,
+                4,
+            ]
+
+            default_index = (
+                options.index(saved_rank)
+                if saved_rank in [1, 2, 3, 4]
+                else 0
+            )
+
+            with column:
+                if asset_path.exists():
+                    st.image(
+                        str(asset_path),
+                        use_container_width=True,
+                    )
+                else:
+                    st.error(
+                        "Image file missing:\n"
+                        f"{asset_path.name}"
+                    )
+
+                city = str(
+                    record.get("city", "Travel scene")
+                ).replace("_", " ").title()
+
+                category = str(
+                    record.get(
+                        "original_category",
+                        "",
+                    )
+                ).replace("_", " ").title()
+
+                st.markdown(f"**{city}**")
+
+                if category and category != "Nan":
+                    st.caption(category)
+
+                rankings[ranking_key] = st.selectbox(
+                    "Your ranking",
+                    options=options,
+                    index=default_index,
+                    key=(
+                        "round_3_"
+                        f"{candidate_id}_ranking"
+                    ),
+                )
+
+        submitted = st.form_submit_button(
+            "Create My Final Preference Profile",
+            type="primary",
+            use_container_width=True,
+        )
+
+    if not submitted:
+        return None
+
+    selected_values = list(rankings.values())
+
+    if "Choose a rank" in selected_values:
+        st.error("Please rank all four images.")
+        return None
+
+    integer_rankings = {
+        candidate_id: int(rank)
+        for candidate_id, rank in rankings.items()
+    }
+
+    if sorted(integer_rankings.values()) != [1, 2, 3, 4]:
+        st.error(
+            "Each ranking must be used exactly once. "
+            "Your rankings must include 1, 2, 3 and 4."
+        )
+        return None
+
+    return integer_rankings
 
 
 # --------------------------------------------------
@@ -889,6 +1292,26 @@ elif st.session_state.stage == 3:
             preliminary_upv
         )
 
+        st.session_state[
+            "adaptive_candidate_ids"
+        ] = select_adaptive_candidates(
+            st.session_state[
+                "preliminary_upv"
+            ]
+        )
+
+        st.session_state[
+            "round_3_rankings"
+        ] = {}
+
+        st.session_state[
+            "round_3_vector"
+        ] = None
+
+        st.session_state[
+            "final_upv"
+        ] = None
+
         move_to_stage(4)
 
     if st.button(
@@ -898,87 +1321,139 @@ elif st.session_state.stage == 3:
 
 
 # --------------------------------------------------
-# Stage 4: Preliminary preference profile
+# Stage 4: Adaptive image round
 # --------------------------------------------------
 
 elif st.session_state.stage == 4:
     st.markdown(
         """
         <div class="stage-box">
-        <strong>Preliminary Preference Profile:</strong>
-        Your eight rankings have been converted into
-        a numerical representation of your visual
-        travel preferences.
+        <strong>Adaptive Image Round 3:</strong>
+        These four images were chosen by comparing your
+        preliminary preference vector with the adaptive
+        candidate pool.
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    preference_vector = np.asarray(
-        st.session_state[
-            "preliminary_upv"
-        ]
-    )
-
-    similarities = (
-        calculate_cosine_similarities(
-            preference_vector
+    if not st.session_state.adaptive_candidate_ids:
+        st.session_state.adaptive_candidate_ids = (
+            select_adaptive_candidates(
+                np.asarray(
+                    st.session_state.preliminary_upv
+                )
+            )
         )
+
+    round_3_results = (
+        display_adaptive_ranking_round()
     )
 
-    results = (
-        selection_manifest[
-            [
-                "image_id",
-                "cluster",
-                "label",
-                "round",
-            ]
+    if round_3_results is not None:
+        st.session_state.round_3_rankings = (
+            round_3_results
+        )
+
+        round_3_vector = (
+            calculate_adaptive_round_vector(
+                round_3_results
+            )
+        )
+
+        st.session_state.round_3_vector = (
+            round_3_vector
+        )
+
+        final_upv = (
+            0.30
+            * np.asarray(
+                st.session_state.round_1_vector
+            )
+            + 0.30
+            * np.asarray(
+                st.session_state.round_2_vector
+            )
+            + 0.40
+            * round_3_vector
+        )
+
+        st.session_state.final_upv = (
+            normalize_vector(final_upv)
+        )
+
+        move_to_stage(5)
+
+    if st.button("Back to Image Round 2"):
+        move_to_stage(3)
+
+
+# --------------------------------------------------
+# Stage 5: Final preference profile
+# --------------------------------------------------
+
+elif st.session_state.stage == 5:
+    st.markdown(
+        """
+        <div class="stage-box">
+        <strong>Final Preference Profile:</strong>
+        Your three image-ranking rounds have been
+        combined into your completed User Preference
+        Vector (UPV).
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    final_upv = np.asarray(
+        st.session_state.final_upv
+    )
+
+    similarities = calculate_cosine_similarities(
+        final_upv
+    )
+
+    results = selection_manifest[
+        [
+            "image_id",
+            "cluster",
+            "label",
+            "round",
         ]
-        .copy()
-    )
+    ].copy()
 
-    results["cosine_similarity"] = (
-        similarities
-    )
+    results["cosine_similarity"] = similarities
 
     results = results.sort_values(
-        by="cosine_similarity",
+        "cosine_similarity",
         ascending=False,
     ).reset_index(drop=True)
 
     st.success(
-        "Your preliminary User Preference "
-        "Vector was calculated successfully."
+        "Your final User Preference Vector was "
+        "calculated successfully."
     )
 
-    st.subheader(
-        "Your strongest visual interests"
-    )
+    st.subheader("Your strongest visual interests")
 
     top_columns = st.columns(3)
 
     for result_number in range(3):
-        result = results.iloc[
-            result_number
-        ]
+        result = results.iloc[result_number]
 
-        with top_columns[
-            result_number
-        ]:
+        with top_columns[result_number]:
             st.metric(
                 label=result["label"],
                 value=(
                     f"{result['cosine_similarity']:.3f}"
                 ),
             )
-
             st.caption(
                 f"Cluster {result['cluster']}"
             )
 
     st.subheader(
-        "Similarity to all eight experiences"
+        "Similarity to the original travel experiences"
     )
 
     display_results = results[
@@ -1001,60 +1476,48 @@ elif st.session_state.stage == 4:
         use_container_width=True,
     )
 
-    with st.expander(
-        "Technical details"
-    ):
-        st.write(
-            "UPV dimensions:",
-            len(preference_vector),
-        )
+    st.info(
+        "Next, this final UPV will be compared with "
+        "destination vectors. The resulting destination "
+        "scores will then be filtered using your dates, "
+        "budget, departure airport and must-visit city."
+    )
 
+    with st.expander("Technical details"):
         st.write(
-            "UPV vector length:",
+            "Final UPV dimensions:",
+            len(final_upv),
+        )
+        st.write(
+            "Final UPV vector length:",
             round(
-                float(
-                    np.linalg.norm(
-                        preference_vector
-                    )
-                ),
+                float(np.linalg.norm(final_upv)),
                 6,
             ),
         )
-
+        st.write(
+            "Formula: normalize(0.30 × Round 1 + "
+            "0.30 × Round 2 + 0.40 × Round 3)"
+        )
+        st.write(
+            "Adaptive candidate IDs:",
+            st.session_state.adaptive_candidate_ids,
+        )
         st.write(
             "Round 1 rankings:",
-            st.session_state[
-                "round_1_rankings"
-            ],
+            st.session_state.round_1_rankings,
         )
-
         st.write(
             "Round 2 rankings:",
-            st.session_state[
-                "round_2_rankings"
-            ],
+            st.session_state.round_2_rankings,
+        )
+        st.write(
+            "Round 3 rankings:",
+            st.session_state.round_3_rankings,
         )
 
-    st.info(
-        "The next development step will use this "
-        "preference vector to choose four new images "
-        "for an adaptive third round."
-    )
-
-    back_column, future_column = (
-        st.columns(2)
-    )
-
-    with back_column:
-        if st.button(
-            "Back to Image Round 2",
-            use_container_width=True,
-        ):
-            move_to_stage(3)
-
-    with future_column:
-        st.button(
-            "Adaptive Round 3 Coming Next",
-            disabled=True,
-            use_container_width=True,
-        )
+    if st.button(
+        "Back to Adaptive Round 3",
+        use_container_width=True,
+    ):
+        move_to_stage(4)
