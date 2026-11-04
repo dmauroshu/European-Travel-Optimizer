@@ -1,0 +1,21 @@
+city_key,destination_name,primary_airport_code,alternate_airport_codes
+amsterdam_netherlands,"Amsterdam, Netherlands",AMS,
+athens_greece,"Athens, Greece",ATH,
+barcelona_spain,"Barcelona, Spain",BCN,
+berlin_germany,"Berlin, Germany",BER,
+budapest_hungary,"Budapest, Hungary",BUD,
+copenhagen_denmark,"Copenhagen, Denmark",CPH,
+dublin_ireland,"Dublin, Ireland",DUB,
+edinburgh_scotland,"Edinburgh, Scotland",EDI,
+interlaken_switzerland,"Interlaken, Switzerland",ZRH,"GVA|BSL"
+istanbul_turkey,"Istanbul, Turkey",IST,SAW
+lisbon_portugal,"Lisbon, Portugal",LIS,
+london_uk,"London, United Kingdom",LHR,"LGW|STN|LTN"
+madrid_spain,"Madrid, Spain",MAD,
+paris_france,"Paris, France",CDG,ORY
+prague_czech_republic,"Prague, Czech Republic",PRG,
+reykjavik_iceland,"Reykjavik, Iceland",KEF,RKV
+rome_italy,"Rome, Italy",FCO,CIA
+santorini_greece,"Santorini, Greece",JTR,
+venice_italy,"Venice, Italy",VCE,TSF
+vienna_austria,"Vienna, Austria",VIE,
