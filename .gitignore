@@ -239,3 +239,6 @@ backups/
 
 # Jupyter temporary files
 .ipynb_checkpoints/
+
+runtime_data/pricing_cache/
+runtime_data/pricing_requests.csv

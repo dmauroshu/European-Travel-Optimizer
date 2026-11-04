@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from src.recommendation import recommend_destinations
+from src.pricing import price_recommended_destinations
 
 
 # --------------------------------------------------
@@ -254,6 +255,7 @@ default_session_values = {
     "round_3_rankings": {},
     "round_3_vector": None,
     "final_upv": None,
+    "mock_pricing_results": None,
 }
 
 for key, default_value in (
@@ -1241,6 +1243,10 @@ if st.session_state.stage == 1:
                         notes.strip(),
                 }
 
+                st.session_state[
+                    "mock_pricing_results"
+                ] = None
+
                 move_to_stage(2)
 
 
@@ -1416,6 +1422,8 @@ elif st.session_state.stage == 4:
     )
 
     if round_3_results is not None:
+        st.session_state.mock_pricing_results = None
+
         st.session_state.round_3_rankings = (
             round_3_results
         )
@@ -1799,6 +1807,195 @@ elif st.session_state.stage == 6:
                         else f"{context_score * 100:.1f}%"
                     ),
                 )
+
+    st.subheader("Estimated trip prices")
+
+    st.write(
+        "Test the pricing interface using simulated prices "
+        "for your three highest-ranked destinations."
+    )
+
+    st.warning(
+        "Mock prices are generated for development and are "
+        "not live fares or booking quotes. Each destination "
+        "is priced as a separate round trip for your full "
+        "date range; these totals are not yet a combined "
+        "multi-city itinerary."
+    )
+
+    if st.button(
+        "Check Mock Prices for Top 3 Destinations",
+        type="primary",
+        use_container_width=True,
+    ):
+        try:
+            with st.spinner(
+                "Generating mock flight and hotel prices..."
+            ):
+                mock_results = (
+                    price_recommended_destinations(
+                        recommendations=recommendations,
+                        traveler_profile=traveler_profile,
+                        number_of_destinations=min(
+                            3,
+                            len(recommendations),
+                        ),
+                        mode="mock",
+                    )
+                )
+
+            # Recalculate affordability using the current
+            # session budget. This prevents an older cached
+            # search from retaining an outdated budget value.
+            current_budget = float(
+                traveler_profile["total_budget"]
+            )
+
+            mock_results["entered_budget"] = (
+                current_budget
+            )
+
+            mock_results["within_budget"] = (
+                mock_results["estimated_total"]
+                <= current_budget
+            )
+
+            mock_results["budget_remaining"] = (
+                current_budget
+                - mock_results["estimated_total"]
+            ).round(2)
+
+            st.session_state.mock_pricing_results = (
+                mock_results.to_dict(
+                    orient="records"
+                )
+            )
+
+        except Exception as error:
+            st.error(
+                "Mock pricing could not be completed: "
+                f"{error}"
+            )
+
+    if st.session_state.mock_pricing_results:
+        mock_results = pd.DataFrame(
+            st.session_state.mock_pricing_results
+        )
+
+        st.success(
+            "Mock pricing completed without using any "
+            "RouteStack API calls."
+        )
+
+        for _, price_result in mock_results.iterrows():
+            with st.container(border=True):
+                heading_column, total_column = st.columns(
+                    [4, 1]
+                )
+
+                with heading_column:
+                    st.markdown(
+                        f"### {price_result['destination_name']}"
+                    )
+
+                    st.caption(
+                        f"{price_result['origin_airport']} → "
+                        f"{price_result['destination_airport']} · "
+                        f"{int(price_result['trip_nights'])} nights · "
+                        f"{int(price_result['travelers'])} traveler(s)"
+                    )
+
+                with total_column:
+                    st.metric(
+                        "Mock total",
+                        f"${price_result['estimated_total']:,.2f}",
+                    )
+
+                price_columns = st.columns(4)
+
+                with price_columns[0]:
+                    st.metric(
+                        "Flights",
+                        f"${price_result['total_flight_price']:,.2f}",
+                    )
+
+                with price_columns[1]:
+                    st.metric(
+                        "Hotels",
+                        f"${price_result['total_hotel_price']:,.2f}",
+                    )
+
+                with price_columns[2]:
+                    st.metric(
+                        "Local transport",
+                        f"${price_result['estimated_local_transport']:,.2f}",
+                    )
+
+                with price_columns[3]:
+                    budget_remaining = float(
+                        price_result["budget_remaining"]
+                    )
+
+                    st.metric(
+                        "Budget remaining",
+                        f"${budget_remaining:,.2f}",
+                        delta=(
+                            "Within budget"
+                            if bool(
+                                price_result["within_budget"]
+                            )
+                            else "Over budget"
+                        ),
+                        delta_color=(
+                            "normal"
+                            if bool(
+                                price_result["within_budget"]
+                            )
+                            else "inverse"
+                        ),
+                    )
+
+                cache_message = (
+                    "Loaded from cache"
+                    if bool(price_result["cache_hit"])
+                    else "New mock estimate saved to cache"
+                )
+
+                st.caption(
+                    f"{cache_message}. Simulated values only."
+                )
+
+        pricing_table = mock_results[
+            [
+                "destination_name",
+                "destination_airport",
+                "match_percentage",
+                "total_flight_price",
+                "total_hotel_price",
+                "estimated_local_transport",
+                "estimated_total",
+                "within_budget",
+                "cache_hit",
+            ]
+        ].copy()
+
+        pricing_table.columns = [
+            "Destination",
+            "Airport",
+            "Recommendation Match (%)",
+            "Mock Flights ($)",
+            "Mock Hotels ($)",
+            "Mock Local Transport ($)",
+            "Mock Total ($)",
+            "Within Budget",
+            "Cache Hit",
+        ]
+
+        st.dataframe(
+            pricing_table,
+            hide_index=True,
+            use_container_width=True,
+        )
 
     st.subheader("All destination scores")
 
