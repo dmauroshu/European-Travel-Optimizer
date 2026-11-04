@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from src.recommendation import recommend_destinations
+
 
 # --------------------------------------------------
 # Application configuration
@@ -41,6 +43,18 @@ ADAPTIVE_EMBEDDINGS_FILE = (
     PROJECT_ROOT
     / "app_data"
     / "adaptive_candidate_embeddings.npy"
+)
+
+DESTINATION_PROFILES_FILE = (
+    PROJECT_ROOT
+    / "app_data"
+    / "destination_profiles.csv"
+)
+
+DESTINATION_EMBEDDINGS_FILE = (
+    PROJECT_ROOT
+    / "app_data"
+    / "destination_embeddings.npy"
 )
 
 
@@ -95,6 +109,20 @@ def load_adaptive_embeddings():
     )
 
 
+@st.cache_data
+def load_destination_profiles():
+    return pd.read_csv(
+        DESTINATION_PROFILES_FILE
+    )
+
+
+@st.cache_resource
+def load_destination_embeddings():
+    return np.load(
+        DESTINATION_EMBEDDINGS_FILE
+    )
+
+
 if not MANIFEST_FILE.exists():
     st.error(
         "selection_images.csv was not found. "
@@ -123,6 +151,20 @@ if not ADAPTIVE_EMBEDDINGS_FILE.exists():
     )
     st.stop()
 
+if not DESTINATION_PROFILES_FILE.exists():
+    st.error(
+        "destination_profiles.csv was not found. "
+        "Run src/build_destination_profiles.py first."
+    )
+    st.stop()
+
+if not DESTINATION_EMBEDDINGS_FILE.exists():
+    st.error(
+        "destination_embeddings.npy was not found. "
+        "Run src/build_destination_profiles.py first."
+    )
+    st.stop()
+
 
 selection_manifest = (
     load_selection_manifest()
@@ -138,6 +180,14 @@ adaptive_manifest = (
 
 adaptive_embeddings = (
     load_adaptive_embeddings()
+)
+
+destination_profiles = (
+    load_destination_profiles()
+)
+
+destination_embeddings = (
+    load_destination_embeddings()
 )
 
 
@@ -169,6 +219,20 @@ if len(adaptive_manifest) != adaptive_embeddings.shape[0]:
 if selection_embeddings.shape[1] != adaptive_embeddings.shape[1]:
     st.error(
         "The fixed and adaptive image embeddings have "
+        "different dimensions."
+    )
+    st.stop()
+
+if len(destination_profiles) != destination_embeddings.shape[0]:
+    st.error(
+        "The destination profile and destination embedding "
+        "files contain different numbers of destinations."
+    )
+    st.stop()
+
+if selection_embeddings.shape[1] != destination_embeddings.shape[1]:
+    st.error(
+        "The image and destination embeddings have "
         "different dimensions."
     )
     st.stop()
@@ -607,6 +671,7 @@ progress_labels = {
     3: "Image Round 2",
     4: "Adaptive Round 3",
     5: "Preference Profile",
+    6: "Destination Recommendations",
 }
 
 with st.sidebar:
@@ -640,7 +705,7 @@ with st.sidebar:
             )
 
     progress_value = (
-        st.session_state.stage / 5
+        st.session_state.stage / 6
     )
 
     st.progress(
@@ -1516,8 +1581,297 @@ elif st.session_state.stage == 5:
             st.session_state.round_3_rankings,
         )
 
+    back_column, recommendation_column = st.columns(2)
+
+    with back_column:
+        if st.button(
+            "Back to Adaptive Round 3",
+            use_container_width=True,
+        ):
+            move_to_stage(4)
+
+    with recommendation_column:
+        if st.button(
+            "View My Destination Recommendations",
+            type="primary",
+            use_container_width=True,
+        ):
+            move_to_stage(6)
+
+
+# --------------------------------------------------
+# Stage 6: Destination recommendations
+# --------------------------------------------------
+
+elif st.session_state.stage == 6:
+    st.markdown(
+        """
+        <div class="stage-box">
+        <strong>Destination Recommendations:</strong>
+        Your final visual preference vector, selected
+        interests and written travel priorities have been
+        compared with all 20 destination profiles.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    recommendations, diagnostics = recommend_destinations(
+        final_upv=np.asarray(
+            st.session_state.final_upv
+        ),
+        destination_profiles=destination_profiles,
+        destination_embeddings=destination_embeddings,
+        traveler_profile=(
+            st.session_state.traveler_profile
+        ),
+    )
+
+    traveler_profile = (
+        st.session_state.traveler_profile
+    )
+
+    traveler_name = traveler_profile.get(
+        "traveler_name",
+        "Traveler",
+    )
+
+    recommended_count = int(
+        diagnostics[
+            "recommended_destination_count"
+        ]
+    )
+
+    st.success(
+        f"{traveler_name}, your recommendations are ready."
+    )
+
+    metric_columns = st.columns(4)
+
+    with metric_columns[0]:
+        st.metric(
+            "Trip length",
+            f"{diagnostics['trip_length']} days",
+        )
+
+    with metric_columns[1]:
+        st.metric(
+            "Travel pace",
+            diagnostics["travel_pace"],
+        )
+
+    with metric_columns[2]:
+        st.metric(
+            "Suggested cities",
+            recommended_count,
+        )
+
+    with metric_columns[3]:
+        st.metric(
+            "Typical stay",
+            (
+                f"{diagnostics['average_nights_per_city']} "
+                "nights"
+            ),
+        )
+
+    must_visit_input = diagnostics.get(
+        "must_visit_input",
+        "",
+    )
+
+    matched_must_visit = diagnostics.get(
+        "matched_must_visit_city"
+    )
+
+    if must_visit_input:
+        if matched_must_visit:
+            matched_row = recommendations[
+                recommendations["city_key"]
+                == matched_must_visit
+            ].iloc[0]
+
+            st.info(
+                f"Your must-visit request, "
+                f"**{must_visit_input}**, was matched to "
+                f"**{matched_row['destination_name']}** and "
+                "guaranteed a place in the suggested trip."
+            )
+        else:
+            st.warning(
+                f"The must-visit entry “{must_visit_input}” "
+                "could not be matched to one of the 20 "
+                "available destinations."
+            )
+
+    detected_context = diagnostics.get(
+        "detected_context",
+        [],
+    )
+
+    if detected_context:
+        readable_context = ", ".join(
+            item.replace("_", " ").title()
+            for item in detected_context
+        )
+
+        st.caption(
+            "Detected from your additional comments: "
+            f"{readable_context}."
+        )
+
+    st.subheader("Suggested destinations for this trip")
+
+    suggested_destinations = recommendations.head(
+        recommended_count
+    )
+
+    for display_position, (_, destination) in enumerate(
+        suggested_destinations.iterrows(),
+        start=1,
+    ):
+        with st.container(border=True):
+            title_column, score_column = st.columns(
+                [4, 1]
+            )
+
+            with title_column:
+                must_visit_badge = (
+                    " · Must visit"
+                    if bool(
+                        destination["is_must_visit"]
+                    )
+                    else ""
+                )
+
+                st.markdown(
+                    f"### {display_position}. "
+                    f"{destination['destination_name']}"
+                    f"{must_visit_badge}"
+                )
+
+            with score_column:
+                st.metric(
+                    "Overall match",
+                    f"{destination['match_percentage']:.1f}%",
+                )
+
+            st.write(
+                destination[
+                    "recommendation_reason"
+                ]
+            )
+
+            component_columns = st.columns(3)
+
+            with component_columns[0]:
+                st.metric(
+                    "Visual match",
+                    (
+                        f"{destination['visual_score'] * 100:.1f}%"
+                    ),
+                )
+
+            with component_columns[1]:
+                interest_score = destination[
+                    "interest_score"
+                ]
+
+                st.metric(
+                    "Interest match",
+                    (
+                        "Not used"
+                        if pd.isna(interest_score)
+                        else f"{interest_score * 100:.1f}%"
+                    ),
+                )
+
+            with component_columns[2]:
+                context_score = destination[
+                    "context_score"
+                ]
+
+                st.metric(
+                    "Comment match",
+                    (
+                        "Not used"
+                        if pd.isna(context_score)
+                        else f"{context_score * 100:.1f}%"
+                    ),
+                )
+
+    st.subheader("All destination scores")
+
+    score_table = recommendations[
+        [
+            "recommendation_rank",
+            "destination_name",
+            "match_percentage",
+            "visual_score",
+            "interest_score",
+            "context_score",
+            "is_must_visit",
+        ]
+    ].copy()
+
+    score_table["visual_score"] = (
+        score_table["visual_score"]
+        * 100
+    ).round(1)
+
+    score_table["interest_score"] = (
+        score_table["interest_score"]
+        * 100
+    ).round(1)
+
+    score_table["context_score"] = (
+        score_table["context_score"]
+        * 100
+    ).round(1)
+
+    score_table.columns = [
+        "Rank",
+        "Destination",
+        "Overall Match (%)",
+        "Visual Match (%)",
+        "Interest Match (%)",
+        "Comment Match (%)",
+        "Must Visit",
+    ]
+
+    st.dataframe(
+        score_table,
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    with st.expander("How the recommendations were scored"):
+        st.write(
+            "The standard formula uses 65% visual "
+            "similarity, 25% selected-interest match "
+            "and 10% comment-context match. If interests "
+            "or comments are blank, the active weights "
+            "are automatically rebalanced."
+        )
+        st.write(
+            "The must-visit city is treated as a hard "
+            "constraint and is placed first rather than "
+            "receiving an arbitrary score bonus."
+        )
+        st.write(
+            "Budget, dates, departure airport and traveler "
+            "count have been stored but are not applied "
+            "until live flight and hotel pricing is added."
+        )
+
+    st.info(
+        "The next development step is to send the leading "
+        "destinations to the pricing API and determine which "
+        "combination is feasible within the entered budget."
+    )
+
     if st.button(
-        "Back to Adaptive Round 3",
+        "Back to Preference Profile",
         use_container_width=True,
     ):
-        move_to_stage(4)
+        move_to_stage(5)
