@@ -8,6 +8,11 @@ import streamlit as st
 
 from src.recommendation import recommend_destinations
 from src.pricing import price_recommended_destinations
+from src.itinerary import (
+    build_itinerary,
+    calculate_available_destination_nights,
+    determine_destination_count,
+)
 
 
 # --------------------------------------------------
@@ -56,6 +61,12 @@ DESTINATION_EMBEDDINGS_FILE = (
     PROJECT_ROOT
     / "app_data"
     / "destination_embeddings.npy"
+)
+
+AIRPORT_MAPPING_FILE = (
+    PROJECT_ROOT
+    / "app_data"
+    / "destination_airports.csv"
 )
 
 
@@ -124,6 +135,13 @@ def load_destination_embeddings():
     )
 
 
+@st.cache_data
+def load_airport_mappings():
+    return pd.read_csv(
+        AIRPORT_MAPPING_FILE
+    )
+
+
 if not MANIFEST_FILE.exists():
     st.error(
         "selection_images.csv was not found. "
@@ -166,6 +184,13 @@ if not DESTINATION_EMBEDDINGS_FILE.exists():
     )
     st.stop()
 
+if not AIRPORT_MAPPING_FILE.exists():
+    st.error(
+        "destination_airports.csv was not found. "
+        "Create it in app_data before building itineraries."
+    )
+    st.stop()
+
 
 selection_manifest = (
     load_selection_manifest()
@@ -189,6 +214,10 @@ destination_profiles = (
 
 destination_embeddings = (
     load_destination_embeddings()
+)
+
+airport_mappings = (
+    load_airport_mappings()
 )
 
 
@@ -256,6 +285,7 @@ default_session_values = {
     "round_3_vector": None,
     "final_upv": None,
     "mock_pricing_results": None,
+    "itinerary_approved": False,
 }
 
 for key, default_value in (
@@ -674,6 +704,7 @@ progress_labels = {
     4: "Adaptive Round 3",
     5: "Preference Profile",
     6: "Destination Recommendations",
+    7: "Trip Itinerary",
 }
 
 with st.sidebar:
@@ -707,7 +738,7 @@ with st.sidebar:
             )
 
     progress_value = (
-        st.session_state.stage / 6
+        st.session_state.stage / 7
     )
 
     st.progress(
@@ -1118,6 +1149,45 @@ if st.session_state.stage == 1:
                 )
             )
 
+            destination_count_options = [
+                "Let the system decide",
+                "1",
+                "2",
+                "3",
+                "4",
+                "5",
+                "6",
+            ]
+
+            saved_destination_count = (
+                str(
+                    saved_profile.get(
+                        "desired_destination_count",
+                        "Let the system decide",
+                    )
+                )
+            )
+
+            if (
+                saved_destination_count
+                not in destination_count_options
+            ):
+                saved_destination_count = (
+                    "Let the system decide"
+                )
+
+            desired_destination_count = st.selectbox(
+                "How many destinations would you like to visit?",
+                options=destination_count_options,
+                index=destination_count_options.index(
+                    saved_destination_count
+                ),
+                help=(
+                    "The app will verify that your selection "
+                    "is realistic for your dates and travel pace."
+                ),
+            )
+
             must_visit_city = st.text_input(
                 "Must-visit city, if any",
                 value=saved_profile.get(
@@ -1214,6 +1284,40 @@ if st.session_state.stage == 1:
                 )
 
             else:
+                try:
+                    date_information = (
+                        calculate_available_destination_nights(
+                            start_date=start_date,
+                            end_date=end_date,
+                            arrival_offset_days=1,
+                        )
+                    )
+
+                    determine_destination_count(
+                        requested_destination_count=(
+                            desired_destination_count
+                        ),
+                        travel_pace=travel_pace,
+                        available_nights=(
+                            date_information[
+                                "available_destination_nights"
+                            ]
+                        ),
+                        available_recommendations=20,
+                    )
+
+                    if len(
+                        departure_airport.strip()
+                    ) != 3:
+                        raise ValueError(
+                            "Please enter a valid three-letter "
+                            "departure airport code, such as PIT."
+                        )
+
+                except ValueError as error:
+                    st.error(str(error))
+                    st.stop()
+
                 st.session_state[
                     "traveler_profile"
                 ] = {
@@ -1235,6 +1339,8 @@ if st.session_state.stage == 1:
                         trip_length,
                     "travel_pace":
                         travel_pace,
+                    "desired_destination_count":
+                        desired_destination_count,
                     "must_visit_city":
                         must_visit_city.strip(),
                     "experience_types":
@@ -1246,6 +1352,10 @@ if st.session_state.stage == 1:
                 st.session_state[
                     "mock_pricing_results"
                 ] = None
+
+                st.session_state[
+                    "itinerary_approved"
+                ] = False
 
                 move_to_stage(2)
 
@@ -1808,7 +1918,9 @@ elif st.session_state.stage == 6:
                     ),
                 )
 
-    st.subheader("Estimated trip prices")
+    st.subheader(
+        "Optional standalone price comparison — prototype"
+    )
 
     st.write(
         "Test the pricing interface using simulated prices "
@@ -2062,13 +2174,286 @@ elif st.session_state.stage == 6:
         )
 
     st.info(
-        "The next development step is to send the leading "
-        "destinations to the pricing API and determine which "
-        "combination is feasible within the entered budget."
+        "Continue to build one coordinated itinerary with "
+        "exact dates and nights for each destination."
     )
 
-    if st.button(
-        "Back to Preference Profile",
-        use_container_width=True,
+    back_column, itinerary_column = st.columns(2)
+
+    with back_column:
+        if st.button(
+            "Back to Preference Profile",
+            use_container_width=True,
+        ):
+            move_to_stage(5)
+
+    with itinerary_column:
+        if st.button(
+            "Build My Trip Itinerary",
+            type="primary",
+            use_container_width=True,
+        ):
+            move_to_stage(7)
+
+
+# --------------------------------------------------
+# Stage 7: Exact trip itinerary
+# --------------------------------------------------
+
+elif st.session_state.stage == 7:
+    st.markdown(
+        """
+        <div class="stage-box">
+        <strong>Trip Itinerary:</strong>
+        Your destination recommendations have been converted
+        into one coordinated route with exact city dates,
+        hotel nights and transportation legs.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    recommendations, diagnostics = recommend_destinations(
+        final_upv=np.asarray(
+            st.session_state.final_upv
+        ),
+        destination_profiles=destination_profiles,
+        destination_embeddings=destination_embeddings,
+        traveler_profile=(
+            st.session_state.traveler_profile
+        ),
+    )
+
+    try:
+        itinerary, travel_legs, itinerary_summary = (
+            build_itinerary(
+                recommendations=recommendations,
+                traveler_profile=(
+                    st.session_state.traveler_profile
+                ),
+                airport_mappings=airport_mappings,
+                arrival_offset_days=1,
+            )
+        )
+
+    except Exception as error:
+        st.error(
+            "The itinerary could not be created: "
+            f"{error}"
+        )
+
+        if st.button(
+            "Return to Traveler Profile",
+            use_container_width=True,
+        ):
+            move_to_stage(1)
+
+        st.stop()
+
+    summary_columns = st.columns(4)
+
+    with summary_columns[0]:
+        st.metric(
+            "Destinations",
+            itinerary_summary[
+                "destination_count"
+            ],
+        )
+
+    with summary_columns[1]:
+        st.metric(
+            "Nights in Europe",
+            itinerary_summary[
+                "available_destination_nights"
+            ],
+        )
+
+    with summary_columns[2]:
+        st.metric(
+            "Travel pace",
+            itinerary_summary[
+                "travel_pace"
+            ],
+        )
+
+    with summary_columns[3]:
+        st.metric(
+            "Internal distance",
+            (
+                f"{itinerary_summary['estimated_internal_distance_km']:,.0f} km"
+            ),
+        )
+
+    st.caption(
+        "The preliminary schedule assumes the outbound "
+        "flight from the United States arrives in Europe "
+        "one calendar day after departure. Actual RouteStack "
+        "flight times will replace this assumption later."
+    )
+
+    st.subheader("Your recommended route")
+
+    route_names = itinerary.sort_values(
+        "route_order"
+    )["destination_name"].tolist()
+
+    st.markdown(
+        "### "
+        + " → ".join(route_names)
+    )
+
+    for _, destination in (
+        itinerary.sort_values(
+            "route_order"
+        ).iterrows()
     ):
-        move_to_stage(5)
+        with st.container(border=True):
+            heading_column, nights_column = st.columns(
+                [4, 1]
+            )
+
+            with heading_column:
+                st.markdown(
+                    f"### Stop {int(destination['route_order'])}: "
+                    f"{destination['destination_name']}"
+                )
+
+                st.write(
+                    f"**Arrive:** {destination['arrival_date']}"
+                )
+
+                st.write(
+                    f"**Depart:** {destination['departure_date']}"
+                )
+
+                st.caption(
+                    f"Airport: {destination['primary_airport_code']} · "
+                    f"Recommendation match: "
+                    f"{destination['match_percentage']:.1f}%"
+                )
+
+            with nights_column:
+                st.metric(
+                    "Hotel nights",
+                    int(destination["nights"]),
+                )
+
+            if bool(destination["is_must_visit"]):
+                st.success(
+                    "Included as your must-visit destination."
+                )
+
+    st.subheader("Transportation plan")
+
+    display_legs = travel_legs.copy()
+
+    leg_columns = [
+        "leg_number",
+        "leg_type",
+        "from_city",
+        "from_airport",
+        "to_city",
+        "to_airport",
+        "departure_date",
+        "recommended_transport",
+    ]
+
+    for column in leg_columns:
+        if column not in display_legs.columns:
+            display_legs[column] = ""
+
+    display_legs = display_legs[
+        leg_columns
+    ]
+
+    display_legs.columns = [
+        "Leg",
+        "Type",
+        "From",
+        "From Airport",
+        "To",
+        "To Airport",
+        "Date",
+        "Suggested Transport",
+    ]
+
+    st.dataframe(
+        display_legs,
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    st.subheader("Hotel schedule")
+
+    hotel_schedule = itinerary[
+        [
+            "route_order",
+            "destination_name",
+            "hotel_check_in",
+            "hotel_check_out",
+            "nights",
+            "primary_airport_code",
+        ]
+    ].copy()
+
+    hotel_schedule.columns = [
+        "Stop",
+        "Destination",
+        "Check In",
+        "Check Out",
+        "Nights",
+        "Airport",
+    ]
+
+    st.dataframe(
+        hotel_schedule,
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    with st.expander("How this itinerary was created"):
+        st.write(
+            "The system selected the requested number of "
+            "highest-ranked destinations, guaranteed the "
+            "must-visit destination, tested possible city "
+            "orders to reduce geographic backtracking, and "
+            "allocated nights using the travel pace and "
+            "destination recommendation scores."
+        )
+
+        st.write(
+            "RouteStack will later price the international "
+            "legs, inter-city transportation and each hotel "
+            "using the exact dates shown above."
+        )
+
+    st.warning(
+        "Pricing for this coordinated itinerary is not yet "
+        "enabled. The earlier mock-price comparison treats "
+        "each city as a separate full trip and should not be "
+        "interpreted as the total for this itinerary."
+    )
+
+    approval_column, back_column = st.columns(2)
+
+    with approval_column:
+        if st.button(
+            "Approve This Itinerary",
+            type="primary",
+            use_container_width=True,
+        ):
+            st.session_state.itinerary_approved = True
+
+    with back_column:
+        if st.button(
+            "Back to Recommendations",
+            use_container_width=True,
+        ):
+            st.session_state.itinerary_approved = False
+            move_to_stage(6)
+
+    if st.session_state.itinerary_approved:
+        st.success(
+            "Itinerary approved. It is ready for coordinated "
+            "mock pricing and RouteStack sandbox integration."
+        )
