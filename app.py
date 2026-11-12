@@ -28,8 +28,8 @@ from src.database import (
 # --------------------------------------------------
 
 st.set_page_config(
-    page_title="European Travel Optimizer",
-    page_icon="✈️",
+    page_title="EuroMizer | Personalized European Travel",
+    page_icon=":material/public:",
     layout="wide",
 )
 
@@ -926,6 +926,166 @@ def calculate_adaptive_round_vector(rankings):
     return normalize_vector(weighted_average)
 
 
+def normalize_destination_text(value):
+    return re.sub(
+        r"[^a-z0-9]+",
+        "_",
+        str(value).strip().lower(),
+    ).strip("_")
+
+
+def find_destination_image(destination):
+    """Find an existing project image for a destination without new APIs."""
+
+    destination_name = str(
+        destination.get("destination_name", "")
+    )
+    city_name = destination_name.split(",")[0].strip()
+    city_key = str(
+        destination.get(
+            "city_key",
+            normalize_destination_text(destination_name),
+        )
+    )
+
+    search_values = {
+        normalize_destination_text(city_name),
+        normalize_destination_text(city_key),
+        normalize_destination_text(destination_name),
+    }
+
+    manifest_options = [
+        (adaptive_manifest, ["image_path", "asset_path"]),
+        (selection_manifest, ["asset_path", "image_path"]),
+    ]
+
+    preferred_categories = {
+        "landmarks": 0,
+        "skyline_waterfront": 1,
+        "architecture": 2,
+        "streets": 3,
+        "nature_parks": 4,
+        "local_life": 5,
+        "night": 6,
+        "food_markets": 7,
+    }
+
+    for manifest, path_columns in manifest_options:
+        if manifest is None or manifest.empty:
+            continue
+
+        matching_rows = []
+
+        for _, record in manifest.iterrows():
+            searchable_parts = []
+
+            for column in (
+                "city_key",
+                "city",
+                "destination_name",
+                "label",
+                "image_path",
+                "asset_path",
+            ):
+                if column in manifest.columns:
+                    searchable_parts.append(
+                        normalize_destination_text(record.get(column, ""))
+                    )
+
+            searchable_text = "_".join(searchable_parts)
+
+            if any(
+                value and value in searchable_text
+                for value in search_values
+            ):
+                category = normalize_destination_text(
+                    record.get(
+                        "original_category",
+                        record.get("category", ""),
+                    )
+                )
+                matching_rows.append(
+                    (
+                        preferred_categories.get(category, 99),
+                        record,
+                    )
+                )
+
+        for _, record in sorted(
+            matching_rows,
+            key=lambda item: item[0],
+        ):
+            for path_column in path_columns:
+                path_value = record.get(path_column)
+                if pd.isna(path_value) or not str(path_value).strip():
+                    continue
+
+                image_path = PROJECT_ROOT / str(path_value)
+                if image_path.exists():
+                    return image_path
+
+    return None
+
+
+DESTINATION_VISUALS = {
+    "amsterdam_netherlands": ("🇳🇱", "Canals & Museum District"),
+    "athens_greece": ("🇬🇷", "The Acropolis"),
+    "barcelona_spain": ("🇪🇸", "Sagrada Família"),
+    "berlin_germany": ("🇩🇪", "Brandenburg Gate"),
+    "budapest_hungary": ("🇭🇺", "Parliament on the Danube"),
+    "copenhagen_denmark": ("🇩🇰", "Nyhavn Waterfront"),
+    "dublin_ireland": ("🇮🇪", "Trinity College & Temple Bar"),
+    "edinburgh_scotland": ("🏴", "Edinburgh Castle"),
+    "interlaken_switzerland": ("🇨🇭", "The Swiss Alps"),
+    "istanbul_turkey": ("🇹🇷", "Hagia Sophia & the Bosphorus"),
+    "lisbon_portugal": ("🇵🇹", "Belém Tower & Yellow Trams"),
+    "london_united_kingdom": ("🇬🇧", "Big Ben & the Thames"),
+    "madrid_spain": ("🇪🇸", "Royal Palace of Madrid"),
+    "paris_france": ("🇫🇷", "The Eiffel Tower"),
+    "prague_czech_republic": ("🇨🇿", "Charles Bridge"),
+    "reykjavik_iceland": ("🇮🇸", "Hallgrímskirkja & Northern Lights"),
+    "rome_italy": ("🇮🇹", "The Colosseum"),
+    "santorini_greece": ("🇬🇷", "The Caldera & Blue Domes"),
+    "venice_italy": ("🇮🇹", "The Grand Canal"),
+    "vienna_austria": ("🇦🇹", "Schönbrunn Palace"),
+}
+
+
+def destination_visual_details(destination):
+    city_key = normalize_destination_text(
+        destination.get("city_key", "")
+    )
+    destination_name = str(
+        destination.get("destination_name", "Destination")
+    )
+    city_name = destination_name.split(",")[0].strip()
+
+    flag, landmark = DESTINATION_VISUALS.get(
+        city_key,
+        ("🌍", "A new culture to discover"),
+    )
+
+    return city_name, flag, landmark
+
+
+def render_destination_visual(destination):
+    city_name, flag, landmark = destination_visual_details(
+        destination
+    )
+
+    st.markdown(
+        f"""
+        <div class="destination-visual">
+            <div class="destination-flag">{flag}</div>
+            <div class="destination-city">{city_name}</div>
+            <div class="destination-landmark">{landmark}</div>
+            <div class="destination-invitation">GO EXPERIENCE IT</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 # --------------------------------------------------
 # Interface styling
 # --------------------------------------------------
@@ -933,16 +1093,83 @@ def calculate_adaptive_round_vector(rankings):
 st.markdown(
     """
     <style>
+    html, body, [class*="css"], [data-testid="stAppViewContainer"] {
+        font-family: Inter, -apple-system, BlinkMacSystemFont,
+            "Segoe UI", sans-serif;
+    }
+
+    .main .block-container {
+        max-width: 1280px;
+        padding-top: 2rem;
+        padding-bottom: 4rem;
+    }
+
+    h1, h2, h3 {
+        font-family: "Aptos Display", "Segoe UI", sans-serif;
+        letter-spacing: -0.025em;
+        line-height: 1.15;
+    }
+
+    p, label, .stMarkdown, [data-testid="stCaptionContainer"] {
+        line-height: 1.6;
+    }
+
     .main-title {
-        font-size: 2.6rem;
-        font-weight: 700;
+        font-size: clamp(2.4rem, 5vw, 4.25rem);
+        font-weight: 800;
+        letter-spacing: -0.055em;
+        line-height: 1.02;
         margin-bottom: 0.25rem;
+        background: linear-gradient(90deg, #f8fafc, #5eead4 58%, #93c5fd);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+    }
+
+    .brand-lockup {
+        display: flex;
+        align-items: center;
+        gap: 1rem;
+        margin-bottom: 0.8rem;
+    }
+
+    .brand-mark {
+        width: 62px;
+        height: 62px;
+        display: grid;
+        place-items: center;
+        border-radius: 18px;
+        background: linear-gradient(145deg, #0f766e, #2563eb);
+        box-shadow: 0 14px 30px rgba(37, 99, 235, 0.28);
+        flex: 0 0 auto;
+    }
+
+    .brand-mark svg {
+        width: 38px;
+        height: 38px;
+    }
+
+    .brand-name {
+        color: #f8fafc;
+        font-size: clamp(2.35rem, 4.5vw, 4rem);
+        font-weight: 850;
+        letter-spacing: -0.06em;
+        line-height: 0.95;
+    }
+
+    .brand-slogan {
+        color: #5eead4;
+        font-size: 0.75rem;
+        font-weight: 800;
+        letter-spacing: 0.18em;
+        margin-top: 0.55rem;
     }
 
     .subtitle {
-        color: #64748b;
-        font-size: 1.1rem;
-        margin-bottom: 0.35rem;
+        color: #cbd5e1;
+        font-size: 1.18rem;
+        line-height: 1.65;
+        max-width: 780px;
+        margin: 0.65rem 0 0.35rem 0;
     }
 
     .creator-credit {
@@ -966,11 +1193,198 @@ st.markdown(
     }
 
     .summary-box {
-        background-color: #f8fafc;
-        border: 1px solid #e2e8f0;
+        background: linear-gradient(
+            135deg,
+            rgba(15, 118, 110, 0.16),
+            rgba(59, 130, 246, 0.12)
+        );
+        border: 1px solid rgba(45, 212, 191, 0.35);
         border-radius: 10px;
         padding: 1.25rem;
         margin-bottom: 1rem;
+        color: var(--text-color);
+    }
+
+    .route-banner {
+        background: linear-gradient(
+            100deg,
+            rgba(13, 148, 136, 0.22),
+            rgba(37, 99, 235, 0.18)
+        );
+        border: 1px solid rgba(94, 234, 212, 0.4);
+        border-radius: 16px;
+        padding: 1.15rem 1.35rem;
+        margin: 0.75rem 0 1.25rem 0;
+        color: var(--text-color);
+    }
+
+    .route-banner .route-label {
+        color: #94a3b8;
+        font-size: 0.8rem;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        margin-bottom: 0.35rem;
+    }
+
+    .route-banner .route-cities {
+        font-size: 1.35rem;
+        font-weight: 750;
+        line-height: 1.5;
+    }
+
+    .source-chip {
+        display: inline-block;
+        border-radius: 999px;
+        padding: 0.25rem 0.65rem;
+        margin: 0.1rem 0.25rem 0.1rem 0;
+        font-size: 0.78rem;
+        font-weight: 700;
+        background: rgba(59, 130, 246, 0.16);
+        border: 1px solid rgba(96, 165, 250, 0.4);
+        color: var(--text-color);
+    }
+
+    .travel-manifesto {
+        background: linear-gradient(
+            115deg,
+            rgba(15, 118, 110, 0.3),
+            rgba(37, 99, 235, 0.2),
+            rgba(249, 115, 22, 0.14)
+        );
+        border: 1px solid rgba(94, 234, 212, 0.3);
+        border-radius: 18px;
+        padding: 1.05rem 1.25rem;
+        margin: 1.25rem 0 1.5rem 0;
+        color: #e2e8f0;
+        font-size: 1.02rem;
+    }
+
+    .travel-manifesto strong {
+        color: #5eead4;
+    }
+
+    .destination-visual {
+        min-height: 220px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        border-radius: 16px;
+        padding: 1rem;
+        background:
+            radial-gradient(circle at 20% 15%, rgba(94, 234, 212, 0.25), transparent 35%),
+            radial-gradient(circle at 85% 85%, rgba(249, 115, 22, 0.18), transparent 36%),
+            linear-gradient(145deg, #0f172a, #172554);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        box-shadow: 0 14px 32px rgba(0, 0, 0, 0.2);
+    }
+
+    .destination-flag {
+        font-size: 4rem;
+        line-height: 1;
+        filter: drop-shadow(0 8px 12px rgba(0, 0, 0, 0.28));
+    }
+
+    .destination-city {
+        margin-top: 0.75rem;
+        color: #f8fafc;
+        font-size: 1.25rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+    }
+
+    .destination-landmark {
+        color: #cbd5e1;
+        font-size: 0.88rem;
+        margin-top: 0.25rem;
+    }
+
+    .destination-invitation {
+        color: #5eead4;
+        font-size: 0.65rem;
+        font-weight: 800;
+        letter-spacing: 0.13em;
+        margin-top: 0.75rem;
+    }
+
+    div.stButton > button[kind="primary"] {
+        border: 0;
+        color: white;
+        font-weight: 750;
+        background: linear-gradient(90deg, #0f766e, #2563eb);
+        box-shadow: 0 8px 22px rgba(37, 99, 235, 0.2);
+    }
+
+    div.stButton > button[kind="primary"]:hover {
+        background: linear-gradient(90deg, #14b8a6, #3b82f6);
+        transform: translateY(-1px);
+    }
+
+    [data-testid="stMetricValue"] {
+        font-weight: 760;
+        letter-spacing: -0.035em;
+    }
+
+    .progress-step {
+        display: grid;
+        grid-template-columns: 32px 1fr;
+        gap: 0.65rem;
+        align-items: center;
+        position: relative;
+        padding: 0.32rem 0;
+        color: #64748b;
+    }
+
+    .progress-step:not(:last-child)::after {
+        content: "";
+        position: absolute;
+        left: 15px;
+        top: 36px;
+        width: 2px;
+        height: 10px;
+        background: #334155;
+    }
+
+    .progress-marker {
+        width: 30px;
+        height: 30px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        border: 1px solid #475569;
+        background: #111827;
+        color: #94a3b8;
+        font-size: 0.78rem;
+        font-weight: 800;
+    }
+
+    .progress-label {
+        font-size: 0.84rem;
+        font-weight: 650;
+        line-height: 1.2;
+    }
+
+    .progress-step.completed {
+        color: #99f6e4;
+    }
+
+    .progress-step.completed .progress-marker {
+        border-color: #0f766e;
+        background: rgba(15, 118, 110, 0.28);
+        color: #5eead4;
+    }
+
+    .progress-step.current {
+        color: #f8fafc;
+    }
+
+    .progress-step.current .progress-marker {
+        border-color: #60a5fa;
+        background: linear-gradient(145deg, #0f766e, #2563eb);
+        color: white;
+        box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.12);
     }
 
     div[data-testid="stImage"] img {
@@ -989,21 +1403,45 @@ st.markdown(
 # --------------------------------------------------
 
 st.markdown(
-    '<div class="main-title">'
-    "European Travel Optimizer"
-    "</div>",
+    """
+    <div class="brand-lockup">
+        <div class="brand-mark" aria-label="EuroMizer globe logo">
+            <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <circle cx="32" cy="32" r="23" stroke="white" stroke-width="3"/>
+                <path d="M9 32H55M32 9C39 16 42 23 42 32C42 41 39 48 32 55M32 9C25 16 22 23 22 32C22 41 25 48 32 55" stroke="white" stroke-width="3" stroke-linecap="round"/>
+                <path d="M15 20C25 24 39 24 49 20M15 44C25 40 39 40 49 44" stroke="white" stroke-width="2.5" stroke-linecap="round" opacity="0.85"/>
+            </svg>
+        </div>
+        <div>
+            <div class="brand-name">EuroMizer</div>
+            <div class="brand-slogan">GO EXPERIENCE IT</div>
+        </div>
+    </div>
+    """,
     unsafe_allow_html=True,
 )
 
 st.markdown(
     '<div class="subtitle">'
-    "Discover destinations that match your visual "
-    "preferences, travel interests, dates and budget."
+    "A visual-first European travel planner that turns what inspires "
+    "you into destinations, an optimized route and a transparent budget."
     "</div>",
     unsafe_allow_html=True,
 )
 
 if st.session_state.stage == 1:
+    st.markdown(
+        """
+        <div class="travel-manifesto">
+            <strong>Your world is bigger than your feed.</strong>
+            Discover cities through the architecture, food, landscapes,
+            streets and cultures that genuinely move you—then turn those
+            instincts into a trip you can understand and afford.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
     st.markdown(
         '<div class="creator-credit">'
         "Created by Dominic Mauro, Data Analytics Student "
@@ -1028,50 +1466,43 @@ progress_labels = {
 }
 
 with st.sidebar:
-    st.header("Your Progress")
+    st.markdown("### Trip-building progress")
 
     for stage_number, stage_label in (
         progress_labels.items()
     ):
-        if (
-            st.session_state.stage
-            == stage_number
-        ):
-            st.write(
-                f"➡️ **{stage_number}. "
-                f"{stage_label}**"
-            )
-
-        elif (
-            st.session_state.stage
-            > stage_number
-        ):
-            st.write(
-                f"✅ {stage_number}. "
-                f"{stage_label}"
-            )
-
+        if st.session_state.stage > stage_number:
+            step_state = "completed"
+        elif st.session_state.stage == stage_number:
+            step_state = "current"
         else:
-            st.write(
-                f"○ {stage_number}. "
-                f"{stage_label}"
-            )
+            step_state = "upcoming"
+
+        st.markdown(
+            f"""
+            <div class="progress-step {step_state}">
+                <div class="progress-marker">{stage_number}</div>
+                <div class="progress-label">{stage_label}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
     progress_value = (
         st.session_state.stage / 7
     )
 
-    st.progress(
-        min(progress_value, 1.0)
+    st.caption(
+        f"Step {st.session_state.stage} of 7 · "
+        f"{progress_value * 100:.0f}% complete"
     )
 
     st.divider()
 
     if st.session_state.database_session_id:
-        st.success("Session logging active")
         st.caption(
-            "Anonymous session: "
-            f"{st.session_state.database_session_id[:8]}…"
+            "Your responses are saved anonymously for "
+            "capstone evaluation."
         )
     elif st.session_state.database_last_error:
         st.warning("Database logging is currently unavailable.")
@@ -2066,10 +2497,6 @@ elif st.session_state.stage == 5:
                 f"Cluster {result['cluster']}"
             )
 
-    st.subheader(
-        "Similarity to the original travel experiences"
-    )
-
     display_results = results[
         [
             "label",
@@ -2084,11 +2511,19 @@ elif st.session_state.stage == 5:
         "Cosine Similarity",
     ]
 
-    st.dataframe(
-        display_results,
-        hide_index=True,
-        use_container_width=True,
-    )
+    with st.expander(
+        "Explore the similarity scores behind your profile"
+    ):
+        st.caption(
+            "Cosine similarity measures how closely your final "
+            "visual preference vector points toward each original "
+            "travel experience. Higher values indicate a closer match."
+        )
+        st.dataframe(
+            display_results,
+            hide_index=True,
+            use_container_width=True,
+        )
 
     st.info(
         "Next, this final UPV will be compared with "
@@ -2346,9 +2781,12 @@ elif st.session_state.stage == 6:
         start=1,
     ):
         with st.container(border=True):
-            title_column, score_column = st.columns(
-                [4, 1]
+            image_column, title_column, score_column = st.columns(
+                [1.25, 3.6, 1]
             )
+
+            with image_column:
+                render_destination_visual(destination)
 
             with title_column:
                 must_visit_badge = (
@@ -2421,8 +2859,6 @@ elif st.session_state.stage == 6:
         "of nights assigned to each destination."
     )
 
-    st.subheader("All destination scores")
-
     score_table = recommendations[
         [
             "recommendation_rank",
@@ -2460,11 +2896,12 @@ elif st.session_state.stage == 6:
         "Must Visit",
     ]
 
-    st.dataframe(
-        score_table,
-        hide_index=True,
-        use_container_width=True,
-    )
+    with st.expander("Explore all 20 destination scores"):
+        st.dataframe(
+            score_table,
+            hide_index=True,
+            use_container_width=True,
+        )
 
     with st.expander("How the recommendations were scored"):
         st.write(
@@ -2610,8 +3047,13 @@ elif st.session_state.stage == 7:
     )["destination_name"].tolist()
 
     st.markdown(
-        "### "
-        + " → ".join(route_names)
+        f"""
+        <div class="route-banner">
+            <div class="route-label">Your optimized European route</div>
+            <div class="route-cities">{' &nbsp;→&nbsp; '.join(route_names)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
     for _, destination in (
@@ -2620,9 +3062,12 @@ elif st.session_state.stage == 7:
         ).iterrows()
     ):
         with st.container(border=True):
-            heading_column, nights_column = st.columns(
-                [4, 1]
+            image_column, heading_column, nights_column = st.columns(
+                [1.35, 3.4, 1]
             )
+
+            with image_column:
+                render_destination_visual(destination)
 
             with heading_column:
                 st.markdown(
@@ -2644,18 +3089,17 @@ elif st.session_state.stage == 7:
                     f"{destination['match_percentage']:.1f}%"
                 )
 
+                if bool(destination["is_must_visit"]):
+                    st.markdown(
+                        "<span class='source-chip'>Priority destination</span>",
+                        unsafe_allow_html=True,
+                    )
+
             with nights_column:
                 st.metric(
-                    "Hotel nights",
+                    "Nights",
                     int(destination["nights"]),
                 )
-
-            if bool(destination["is_must_visit"]):
-                st.success(
-                    "Included as your must-visit destination."
-                )
-
-    st.subheader("Transportation plan")
 
     display_legs = travel_legs.copy()
 
@@ -2689,13 +3133,12 @@ elif st.session_state.stage == 7:
         "Suggested Transport",
     ]
 
-    st.dataframe(
-        display_legs,
-        hide_index=True,
-        use_container_width=True,
-    )
-
-    st.subheader("Hotel schedule")
+    with st.expander("View transportation schedule"):
+        st.dataframe(
+            display_legs,
+            hide_index=True,
+            use_container_width=True,
+        )
 
     hotel_schedule = itinerary[
         [
@@ -2717,11 +3160,12 @@ elif st.session_state.stage == 7:
         "Airport",
     ]
 
-    st.dataframe(
-        hotel_schedule,
-        hide_index=True,
-        use_container_width=True,
-    )
+    with st.expander("View lodging schedule"):
+        st.dataframe(
+            hotel_schedule,
+            hide_index=True,
+            use_container_width=True,
+        )
 
     with st.expander("How this itinerary was created"):
         st.write(
@@ -2739,7 +3183,7 @@ elif st.session_state.stage == 7:
             "using the exact dates shown above."
         )
 
-    st.subheader("Coordinated trip pricing")
+    st.subheader("Trip cost preview")
 
     pricing_mode = str(
         st.secrets.get("ROUTESTACK_MODE", "sandbox")
@@ -2748,22 +3192,40 @@ elif st.session_state.stage == 7:
     if pricing_mode not in {"sandbox", "live"}:
         pricing_mode = "sandbox"
 
-    expected_searches = len(travel_legs) + len(itinerary)
+    destination_count = len(itinerary)
+    expected_searches = len(travel_legs) + destination_count
+
+    st.info(
+        "EuroMizer will check flights and lodging for the exact "
+        "route, dates and number of nights shown above. Prices are "
+        "planning estimates and may change before booking."
+    )
+
+    if destination_count >= 3:
+        st.warning(
+            f"This {destination_count}-city itinerary may require "
+            f"up to {expected_searches} separate pricing searches. "
+            "It can take one to three minutes, so keep this tab open "
+            "and click the pricing button only once."
+        )
+    else:
+        st.caption(
+            "Most one- and two-city estimates finish within a minute, "
+            "although supplier response times can vary."
+        )
 
     if pricing_mode == "sandbox":
-        st.info(
-            "Sandbox mode is active. RouteStack will return "
-            "test inventory using the exact route, dates and "
-            "hotel nights without consuming live-call credits."
+        st.caption(
+            "Pricing source: RouteStack sandbox inventory. "
+            "No live-call credits will be used."
         )
-        pricing_button_label = "Check RouteStack Sandbox Prices"
+        pricing_button_label = "Estimate My Trip Cost"
     else:
-        st.warning(
-            "Live pricing mode is active. Clicking the button "
-            f"may make up to {expected_searches} RouteStack "
-            "searches unless a matching quote is cached."
+        st.caption(
+            "Pricing source: RouteStack live inventory. A previously "
+            "cached quote will be reused when available."
         )
-        pricing_button_label = "Check Live RouteStack Prices"
+        pricing_button_label = "Check Current Trip Prices"
 
     if st.button(
         pricing_button_label,
@@ -2772,7 +3234,8 @@ elif st.session_state.stage == 7:
     ):
         try:
             with st.spinner(
-                "Searching coordinated flights and hotels..."
+                "EuroMizer is checking flights and lodging for your "
+                "exact route. Please keep this tab open..."
             ):
                 st.session_state.itinerary_pricing_result = (
                     price_itinerary(
@@ -2808,42 +3271,60 @@ elif st.session_state.stage == 7:
         st.success(source_label)
         st.caption(pricing_result.get("price_warning", ""))
 
-        price_columns = st.columns(5)
+        travelers = max(
+            1,
+            int(pricing_result.get("travelers", 1)),
+        )
+        trip_total = float(pricing_result["estimated_total"])
+        per_traveler_total = trip_total / travelers
+        total_budget = float(
+            st.session_state.traveler_profile.get(
+                "total_budget",
+                0,
+            )
+        )
 
-        with price_columns[0]:
+        st.markdown("### Your trip estimate")
+
+        headline_columns = st.columns(4)
+
+        with headline_columns[0]:
             st.metric(
-                "International flights",
-                f"${pricing_result['international_flight_total']:,.2f}",
+                "Estimated trip total",
+                f"${trip_total:,.2f}",
             )
 
-        with price_columns[1]:
+        with headline_columns[1]:
             st.metric(
-                "Between-city travel",
-                f"${pricing_result['internal_transport_total']:,.2f}",
-            )
-
-        with price_columns[2]:
-            st.metric(
-                "Hotels",
-                f"${pricing_result['hotel_total']:,.2f}",
-            )
-
-        with price_columns[3]:
-            st.metric(
-                "Local + activities",
-                (
-                    f"${pricing_result['local_transport_total'] + pricing_result['food_activity_total']:,.2f}"
+                "Estimated per traveler",
+                f"${per_traveler_total:,.2f}",
+                help=(
+                    f"Trip total divided across {travelers} "
+                    "traveler(s)."
                 ),
             )
 
-        with price_columns[4]:
+        with headline_columns[2]:
             st.metric(
-                "Estimated trip total",
-                f"${pricing_result['estimated_total']:,.2f}",
+                "Entered trip budget",
+                f"${total_budget:,.2f}",
+            )
+
+        with headline_columns[3]:
+            st.metric(
+                "Budget position",
+                (
+                    f"${abs(pricing_result['budget_remaining']):,.2f} "
+                    + (
+                        "remaining"
+                        if pricing_result.get("within_budget")
+                        else "over"
+                    )
+                ),
                 delta=(
-                    f"${pricing_result['budget_remaining']:,.2f} remaining"
+                    "Within budget"
                     if pricing_result.get("within_budget")
-                    else f"${abs(pricing_result['budget_remaining']):,.2f} over budget"
+                    else "Review itinerary"
                 ),
                 delta_color=(
                     "normal"
@@ -2852,14 +3333,97 @@ elif st.session_state.stage == 7:
                 ),
             )
 
+        st.markdown("#### Where the estimate goes")
+
+        local_activity_total = float(
+            pricing_result["local_transport_total"]
+            + pricing_result["food_activity_total"]
+        )
+
+        breakdown_values = {
+            "International flights": float(
+                pricing_result["international_flight_total"]
+            ),
+            "Between-city travel": float(
+                pricing_result["internal_transport_total"]
+            ),
+            "Lodging": float(pricing_result["hotel_total"]),
+            "Local + activities": local_activity_total,
+        }
+
+        breakdown_columns = st.columns(4)
+
+        for column, (label, value) in zip(
+            breakdown_columns,
+            breakdown_values.items(),
+        ):
+            with column:
+                share = (
+                    value / trip_total * 100
+                    if trip_total > 0
+                    else 0
+                )
+                st.metric(label, f"${value:,.2f}")
+                st.progress(min(max(share / 100, 0.0), 1.0))
+                st.caption(f"{share:.1f}% of trip estimate")
+
+        cost_chart = pd.DataFrame(
+            {
+                "Category": list(breakdown_values.keys()),
+                "Estimated cost": list(breakdown_values.values()),
+            }
+        ).set_index("Category")
+
+        with st.expander("View cost chart and calculation method"):
+            st.bar_chart(
+                cost_chart,
+                horizontal=True,
+                color="#14b8a6",
+            )
+
+            st.markdown(
+                "**Trip total = international flights + "
+                "between-city travel + lodging + local transportation "
+                "+ food and activities.**"
+            )
+            st.write(
+                f"${breakdown_values['International flights']:,.2f} + "
+                f"${breakdown_values['Between-city travel']:,.2f} + "
+                f"${breakdown_values['Lodging']:,.2f} + "
+                f"${breakdown_values['Local + activities']:,.2f} "
+                f"= **${trip_total:,.2f}**"
+            )
+            st.caption(
+                "RouteStack supplier quotes are used where available. "
+                "Unavailable components use clearly labeled estimates. "
+                "These figures support planning and are not guaranteed "
+                "bookable prices."
+            )
+
         flight_rows = pricing_result.get(
             "flight_legs",
             pricing_result.get("internal_legs", []),
         )
 
         if flight_rows:
-            st.markdown("#### Flight results")
             flight_table = pd.DataFrame(flight_rows)
+
+            if "total_price" in flight_table.columns:
+                flight_table["price_per_traveler"] = (
+                    pd.to_numeric(
+                        flight_table["total_price"],
+                        errors="coerce",
+                    )
+                    / travelers
+                ).round(2)
+
+            if "is_estimated" in flight_table.columns:
+                flight_table["price_status"] = np.where(
+                    flight_table["is_estimated"].fillna(False),
+                    "Estimated fallback",
+                    "RouteStack quote",
+                )
+
             flight_columns = [
                 column
                 for column in [
@@ -2868,31 +3432,56 @@ elif st.session_state.stage == 7:
                     "to_airport",
                     "departure_date",
                     "provider",
+                    "price_status",
+                    "price_per_traveler",
                     "total_price",
                     "booking_url",
                 ]
                 if column in flight_table.columns
             ]
-            st.dataframe(
-                flight_table[flight_columns],
-                hide_index=True,
-                use_container_width=True,
-                column_config={
-                    "booking_url": st.column_config.LinkColumn(
-                        "Booking link"
-                    ),
-                    "total_price": st.column_config.NumberColumn(
-                        "Total price",
-                        format="$%.2f",
-                    ),
-                },
-            )
+            with st.expander("View detailed flight pricing"):
+                st.dataframe(
+                    flight_table[flight_columns],
+                    hide_index=True,
+                    use_container_width=True,
+                    column_config={
+                        "booking_url": st.column_config.LinkColumn(
+                            "Booking link"
+                        ),
+                        "total_price": st.column_config.NumberColumn(
+                            "Total price",
+                            format="$%.2f",
+                        ),
+                        "price_per_traveler": (
+                            st.column_config.NumberColumn(
+                                "Per traveler",
+                                format="$%.2f",
+                            )
+                        ),
+                    },
+                )
 
         hotel_rows = pricing_result.get("hotel_stays", [])
 
         if hotel_rows:
-            st.markdown("#### Hotel results")
             hotel_table = pd.DataFrame(hotel_rows)
+
+            if "total_price" in hotel_table.columns:
+                hotel_table["price_per_traveler"] = (
+                    pd.to_numeric(
+                        hotel_table["total_price"],
+                        errors="coerce",
+                    )
+                    / travelers
+                ).round(2)
+
+            if "is_estimated" in hotel_table.columns:
+                hotel_table["price_status"] = np.where(
+                    hotel_table["is_estimated"].fillna(False),
+                    "Estimated fallback",
+                    "RouteStack quote",
+                )
+
             hotel_columns = [
                 column
                 for column in [
@@ -2904,25 +3493,34 @@ elif st.session_state.stage == 7:
                     "accommodation_type",
                     "pricing_unit",
                     "provider",
+                    "price_status",
+                    "price_per_traveler",
                     "total_price",
                     "booking_url",
                 ]
                 if column in hotel_table.columns
             ]
-            st.dataframe(
-                hotel_table[hotel_columns],
-                hide_index=True,
-                use_container_width=True,
-                column_config={
-                    "booking_url": st.column_config.LinkColumn(
-                        "Booking link"
-                    ),
-                    "total_price": st.column_config.NumberColumn(
-                        "Stay total",
-                        format="$%.2f",
-                    ),
-                },
-            )
+            with st.expander("View detailed lodging pricing"):
+                st.dataframe(
+                    hotel_table[hotel_columns],
+                    hide_index=True,
+                    use_container_width=True,
+                    column_config={
+                        "booking_url": st.column_config.LinkColumn(
+                            "Booking link"
+                        ),
+                        "total_price": st.column_config.NumberColumn(
+                            "Stay total",
+                            format="$%.2f",
+                        ),
+                        "price_per_traveler": (
+                            st.column_config.NumberColumn(
+                                "Per traveler",
+                                format="$%.2f",
+                            )
+                        ),
+                    },
+                )
 
     approval_column, back_column = st.columns(2)
 

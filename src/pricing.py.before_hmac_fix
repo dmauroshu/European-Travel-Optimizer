@@ -1,0 +1,1544 @@
+from datetime import date, datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+import csv
+import json
+import math
+import os
+
+import pandas as pd
+import requests
+
+
+# ============================================================
+# PATHS AND CONFIGURATION
+# ============================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+AIRPORT_MAPPING_FILE = (
+    PROJECT_ROOT
+    / "app_data"
+    / "destination_airports.csv"
+)
+
+RUNTIME_FOLDER = PROJECT_ROOT / "runtime_data"
+CACHE_FOLDER = RUNTIME_FOLDER / "pricing_cache"
+CALL_LOG_FILE = RUNTIME_FOLDER / "pricing_requests.csv"
+
+VALID_MODES = {"mock", "sandbox", "live"}
+CURRENCY = "USD"
+
+ROUTESTACK_BASE_URLS = {
+    "sandbox": "https://evolvemcp.routestack.ai",
+    "live": "https://mcp.routestack.ai",
+}
+
+ROUTESTACK_FLIGHT_PATHS = [
+    "/v1/flights/search",
+    "/mcp/flight/search",
+    "/mcp/flights/search",
+]
+
+ROUTESTACK_HOTEL_PATHS = [
+    "/v1/hotels/search",
+    "/mcp/hotel/search",
+    "/mcp/hotels/search",
+]
+
+REQUEST_TIMEOUT_SECONDS = 45
+DISCOVERED_PATHS = {}
+ROUTESTACK_AUTH_TOKENS = {}
+
+
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
+
+def utc_timestamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def ensure_runtime_folders():
+    RUNTIME_FOLDER.mkdir(parents=True, exist_ok=True)
+    CACHE_FOLDER.mkdir(parents=True, exist_ok=True)
+
+
+def parse_date(value):
+    if isinstance(value, date):
+        return value
+
+    return date.fromisoformat(str(value))
+
+
+def normalize_airport_code(value):
+    code = str(value).strip().upper()
+
+    if len(code) != 3 or not code.isalpha():
+        raise ValueError(
+            f"Airport code must contain three letters: {code}"
+        )
+
+    return code
+
+
+def stable_number(text, minimum, maximum):
+    """Return a deterministic integer for repeatable mocks."""
+    digest = sha256(text.encode("utf-8")).hexdigest()
+    integer_value = int(digest[:12], 16)
+    return minimum + integer_value % (maximum - minimum + 1)
+
+
+def create_cache_key(parameters):
+    serialized = json.dumps(
+        parameters,
+        sort_keys=True,
+        default=str,
+    )
+
+    return sha256(
+        serialized.encode("utf-8")
+    ).hexdigest()
+
+
+def calculate_season_factor(travel_date):
+    travel_date = parse_date(travel_date)
+
+    if travel_date.month in {6, 7, 8, 12}:
+        return 1.20
+
+    if travel_date.month in {4, 5, 9, 10}:
+        return 1.05
+
+    return 0.95
+
+
+def apply_budget(result, budget):
+    updated_result = dict(result)
+
+    if budget is None:
+        updated_result["entered_budget"] = None
+        updated_result["within_budget"] = None
+        updated_result["budget_remaining"] = None
+        return updated_result
+
+    budget = float(budget)
+    estimated_total = float(updated_result["estimated_total"])
+
+    updated_result["entered_budget"] = budget
+    updated_result["within_budget"] = estimated_total <= budget
+    updated_result["budget_remaining"] = round(
+        budget - estimated_total,
+        2,
+    )
+
+    return updated_result
+
+
+# ============================================================
+# AIRPORT MAPPINGS
+# ============================================================
+
+def load_airport_mappings():
+    if not AIRPORT_MAPPING_FILE.exists():
+        raise FileNotFoundError(
+            "app_data/destination_airports.csv was not found."
+        )
+
+    mappings = pd.read_csv(AIRPORT_MAPPING_FILE)
+
+    required_columns = {
+        "city_key",
+        "destination_name",
+        "primary_airport_code",
+    }
+
+    missing_columns = required_columns - set(mappings.columns)
+
+    if missing_columns:
+        raise ValueError(
+            "Airport mappings are missing: "
+            + ", ".join(sorted(missing_columns))
+        )
+
+    return mappings
+
+
+def get_destination_airport(city_key, airport_mappings=None):
+    if airport_mappings is None:
+        airport_mappings = load_airport_mappings()
+
+    matches = airport_mappings[
+        airport_mappings["city_key"] == city_key
+    ]
+
+    if matches.empty:
+        raise ValueError(
+            f"No airport mapping exists for {city_key}."
+        )
+
+    row = matches.iloc[0]
+
+    return {
+        "city_key": row["city_key"],
+        "destination_name": row["destination_name"],
+        "primary_airport_code": normalize_airport_code(
+            row["primary_airport_code"]
+        ),
+    }
+
+
+# ============================================================
+# CACHE
+# ============================================================
+
+def get_cache_path(cache_key):
+    return CACHE_FOLDER / f"{cache_key}.json"
+
+
+def load_cached_result(cache_key):
+    # Prefer the shared Supabase cache in deployed/classroom use.
+    try:
+        from src.database import load_price_cache
+
+        shared_result = load_price_cache(cache_key)
+        if shared_result is not None:
+            return shared_result
+    except Exception:
+        # Local development can continue if Supabase is unavailable.
+        pass
+
+    cache_path = get_cache_path(cache_key)
+
+    if not cache_path.exists():
+        return None
+
+    with cache_path.open("r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def save_cached_result(cache_key, result, parameters=None):
+    ensure_runtime_folders()
+
+    with get_cache_path(cache_key).open(
+        "w",
+        encoding="utf-8",
+    ) as file:
+        json.dump(result, file, indent=2, default=str)
+
+    try:
+        from src.database import save_price_cache
+
+        save_price_cache(
+            cache_key=cache_key,
+            request_parameters=parameters or {},
+            response_data=result,
+            provider="RouteStack",
+            lifetime_minutes=60,
+        )
+    except Exception:
+        # The local cache remains available during a database outage.
+        pass
+
+
+# ============================================================
+# REQUEST LOGGING
+# ============================================================
+
+def log_pricing_request(
+    search_type,
+    mode,
+    cache_key,
+    cache_hit,
+    status,
+    details="",
+    error_message="",
+):
+    ensure_runtime_folders()
+
+    fieldnames = [
+        "timestamp_utc",
+        "search_type",
+        "mode",
+        "cache_key",
+        "cache_hit",
+        "status",
+        "details",
+        "error_message",
+    ]
+
+    row = {
+        "timestamp_utc": utc_timestamp(),
+        "search_type": search_type,
+        "mode": mode,
+        "cache_key": cache_key,
+        "cache_hit": cache_hit,
+        "status": status,
+        "details": details,
+        "error_message": error_message,
+    }
+
+    file_exists = CALL_LOG_FILE.exists()
+
+    with CALL_LOG_FILE.open(
+        "a",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+
+        if not file_exists:
+            writer.writeheader()
+
+        writer.writerow(row)
+
+
+# ============================================================
+# ITINERARY VALIDATION
+# ============================================================
+
+def validate_itinerary_inputs(
+    itinerary,
+    travel_legs,
+    traveler_profile,
+):
+    required_itinerary_columns = {
+        "city_key",
+        "destination_name",
+        "hotel_check_in",
+        "hotel_check_out",
+        "nights",
+        "primary_airport_code",
+        "route_order",
+    }
+
+    required_leg_columns = {
+        "leg_number",
+        "leg_type",
+        "from_airport",
+        "to_airport",
+        "departure_date",
+    }
+
+    missing_itinerary = (
+        required_itinerary_columns
+        - set(itinerary.columns)
+    )
+
+    missing_legs = required_leg_columns - set(travel_legs.columns)
+
+    if missing_itinerary:
+        raise ValueError(
+            "Itinerary is missing: "
+            + ", ".join(sorted(missing_itinerary))
+        )
+
+    if missing_legs:
+        raise ValueError(
+            "Travel legs are missing: "
+            + ", ".join(sorted(missing_legs))
+        )
+
+    for field in [
+        "departure_airport",
+        "number_of_travelers",
+        "total_budget",
+    ]:
+        if field not in traveler_profile:
+            raise ValueError(
+                f"Traveler profile is missing: {field}"
+            )
+
+    if itinerary.empty:
+        raise ValueError("The itinerary contains no destinations.")
+
+    if travel_legs.empty:
+        raise ValueError("The itinerary contains no travel legs.")
+
+
+def build_itinerary_cache_parameters(
+    itinerary,
+    travel_legs,
+    traveler_profile,
+    mode,
+):
+    ordered_itinerary = itinerary.sort_values("route_order")
+    ordered_legs = travel_legs.sort_values("leg_number")
+
+    hotel_parameters = []
+
+    for _, row in ordered_itinerary.iterrows():
+        hotel_parameters.append(
+            {
+                "city_key": row["city_key"],
+                "check_in": row["hotel_check_in"],
+                "check_out": row["hotel_check_out"],
+                "nights": int(row["nights"]),
+            }
+        )
+
+    leg_parameters = []
+
+    for _, row in ordered_legs.iterrows():
+        leg_parameters.append(
+            {
+                "leg_number": int(row["leg_number"]),
+                "leg_type": row["leg_type"],
+                "from_airport": row["from_airport"],
+                "to_airport": row["to_airport"],
+                "departure_date": row["departure_date"],
+                "recommended_transport": row.get(
+                    "recommended_transport",
+                    "",
+                ),
+            }
+        )
+
+    return {
+        "search_type": "coordinated_itinerary",
+        "mode": mode,
+        "travelers": int(
+            traveler_profile["number_of_travelers"]
+        ),
+        "origin_airport": normalize_airport_code(
+            traveler_profile["departure_airport"]
+        ),
+        "hotels": hotel_parameters,
+        "travel_legs": leg_parameters,
+        "currency": CURRENCY,
+    }
+
+
+# ============================================================
+# ITINERARY-AWARE MOCK PRICING
+# ============================================================
+
+def generate_mock_international_fare(
+    first_airport,
+    last_airport,
+    origin_airport,
+    departure_date,
+    return_date,
+    travelers,
+):
+    seed = (
+        f"international-{origin_airport}-{first_airport}-"
+        f"{last_airport}-{departure_date}-{return_date}"
+    )
+
+    base_per_person = stable_number(seed, 525, 1250)
+    season_factor = calculate_season_factor(departure_date)
+    price_per_person = round(base_per_person * season_factor, 2)
+
+    return {
+        "leg_group": "International open-jaw itinerary",
+        "from_airport": origin_airport,
+        "first_arrival_airport": first_airport,
+        "final_departure_airport": last_airport,
+        "departure_date": str(departure_date),
+        "return_date": str(return_date),
+        "price_per_person": price_per_person,
+        "travelers": travelers,
+        "total_price": round(price_per_person * travelers, 2),
+    }
+
+
+def generate_mock_internal_leg(row, travelers):
+    transport = str(
+        row.get("recommended_transport", "Flight")
+    )
+
+    seed = (
+        f"internal-{row['from_airport']}-"
+        f"{row['to_airport']}-{row['departure_date']}-"
+        f"{transport}"
+    )
+
+    if "train" in transport.lower():
+        base_per_person = stable_number(seed, 35, 150)
+    else:
+        base_per_person = stable_number(seed, 60, 280)
+
+    season_factor = calculate_season_factor(
+        row["departure_date"]
+    )
+
+    price_per_person = round(
+        base_per_person * season_factor,
+        2,
+    )
+
+    return {
+        "leg_number": int(row["leg_number"]),
+        "leg_type": row["leg_type"],
+        "from_city": row.get("from_city", ""),
+        "to_city": row.get("to_city", ""),
+        "from_airport": row["from_airport"],
+        "to_airport": row["to_airport"],
+        "departure_date": row["departure_date"],
+        "transport": transport,
+        "price_per_person": price_per_person,
+        "travelers": travelers,
+        "total_price": round(price_per_person * travelers, 2),
+    }
+
+
+def generate_mock_hotel_stay(row, travelers):
+    nights = int(row["nights"])
+    rooms = max(1, math.ceil(travelers / 2))
+
+    seed = (
+        f"hotel-{row['city_key']}-"
+        f"{row['hotel_check_in']}-{row['hotel_check_out']}"
+    )
+
+    base_nightly_rate = stable_number(seed, 85, 290)
+    season_factor = calculate_season_factor(
+        row["hotel_check_in"]
+    )
+
+    nightly_rate = round(
+        base_nightly_rate * season_factor,
+        2,
+    )
+
+    total_price = round(
+        nightly_rate * nights * rooms,
+        2,
+    )
+
+    return {
+        "city_key": row["city_key"],
+        "destination_name": row["destination_name"],
+        "check_in": row["hotel_check_in"],
+        "check_out": row["hotel_check_out"],
+        "nights": nights,
+        "rooms": rooms,
+        "nightly_rate_per_room": nightly_rate,
+        "total_price": total_price,
+    }
+
+
+def generate_mock_itinerary_pricing(
+    itinerary,
+    travel_legs,
+    traveler_profile,
+):
+    ordered_itinerary = (
+        itinerary.sort_values("route_order")
+        .reset_index(drop=True)
+    )
+
+    ordered_legs = (
+        travel_legs.sort_values("leg_number")
+        .reset_index(drop=True)
+    )
+
+    travelers = int(
+        traveler_profile["number_of_travelers"]
+    )
+
+    origin_airport = normalize_airport_code(
+        traveler_profile["departure_airport"]
+    )
+
+    first_destination = ordered_itinerary.iloc[0]
+    final_destination = ordered_itinerary.iloc[-1]
+    outbound_leg = ordered_legs.iloc[0]
+    return_leg = ordered_legs.iloc[-1]
+
+    international_fare = generate_mock_international_fare(
+        first_airport=first_destination["primary_airport_code"],
+        last_airport=final_destination["primary_airport_code"],
+        origin_airport=origin_airport,
+        departure_date=outbound_leg["departure_date"],
+        return_date=return_leg["departure_date"],
+        travelers=travelers,
+    )
+
+    internal_leg_results = []
+
+    for _, leg in ordered_legs.iterrows():
+        if leg["leg_type"] == "Between destinations":
+            internal_leg_results.append(
+                generate_mock_internal_leg(leg, travelers)
+            )
+
+    hotel_results = []
+
+    for _, destination in ordered_itinerary.iterrows():
+        hotel_results.append(
+            generate_mock_hotel_stay(destination, travelers)
+        )
+
+    total_destination_nights = int(
+        ordered_itinerary["nights"].sum()
+    )
+
+    local_transport_results = []
+
+    for _, destination in ordered_itinerary.iterrows():
+        daily_per_person = stable_number(
+            f"local-{destination['city_key']}",
+            12,
+            35,
+        )
+
+        total_price = round(
+            daily_per_person
+            * int(destination["nights"])
+            * travelers,
+            2,
+        )
+
+        local_transport_results.append(
+            {
+                "destination_name": destination["destination_name"],
+                "daily_price_per_person": daily_per_person,
+                "days": int(destination["nights"]),
+                "travelers": travelers,
+                "total_price": total_price,
+            }
+        )
+
+    daily_food_activity_allowance = stable_number(
+        "food-activities-" + "-".join(
+            ordered_itinerary["city_key"].tolist()
+        ),
+        65,
+        115,
+    )
+
+    food_activity_total = round(
+        daily_food_activity_allowance
+        * total_destination_nights
+        * travelers,
+        2,
+    )
+
+    international_total = float(
+        international_fare["total_price"]
+    )
+
+    internal_transport_total = round(
+        sum(result["total_price"] for result in internal_leg_results),
+        2,
+    )
+
+    hotel_total = round(
+        sum(result["total_price"] for result in hotel_results),
+        2,
+    )
+
+    local_transport_total = round(
+        sum(result["total_price"] for result in local_transport_results),
+        2,
+    )
+
+    estimated_total = round(
+        international_total
+        + internal_transport_total
+        + hotel_total
+        + local_transport_total
+        + food_activity_total,
+        2,
+    )
+
+    return {
+        "pricing_mode": "mock",
+        "is_live_price": False,
+        "price_warning": (
+            "Simulated itinerary estimate for testing. "
+            "This is not a live fare or booking quote."
+        ),
+        "currency": CURRENCY,
+        "travelers": travelers,
+        "destination_count": len(ordered_itinerary),
+        "destination_nights": total_destination_nights,
+        "route": ordered_itinerary["destination_name"].tolist(),
+        "international_fare": international_fare,
+        "internal_legs": internal_leg_results,
+        "hotel_stays": hotel_results,
+        "local_transport": local_transport_results,
+        "daily_food_activity_allowance_per_person": (
+            daily_food_activity_allowance
+        ),
+        "international_flight_total": international_total,
+        "internal_transport_total": internal_transport_total,
+        "hotel_total": hotel_total,
+        "local_transport_total": local_transport_total,
+        "food_activity_total": food_activity_total,
+        "estimated_total": estimated_total,
+        "generated_at_utc": utc_timestamp(),
+    }
+
+
+# ============================================================
+# ROUTESTACK REST CLIENT
+# ============================================================
+
+def get_secret_value(name, default=None):
+    """Read configuration from Streamlit secrets or the environment."""
+
+    environment_value = os.getenv(name)
+    if environment_value not in (None, ""):
+        return environment_value
+
+    try:
+        import streamlit as st
+
+        if name in st.secrets:
+            return st.secrets[name]
+    except Exception:
+        pass
+
+    return default
+
+
+def authenticate_routestack(mode):
+    """Exchange the RouteStack key and secret for a temporary JWT."""
+
+    api_key = get_secret_value("ROUTESTACK_API_KEY")
+    api_secret = get_secret_value("ROUTESTACK_API_SECRET")
+
+    if not api_key:
+        raise RuntimeError(
+            "ROUTESTACK_API_KEY is missing from Streamlit secrets."
+        )
+
+    # RouteStack's sandbox credentials are supplied directly on
+    # every REST request. Do not call either JWT login endpoint;
+    # the sandbox host does not expose a compatible login flow.
+    if mode == "sandbox":
+        if not api_secret:
+            raise RuntimeError(
+                "ROUTESTACK_API_SECRET is required in sandbox mode."
+            )
+        return str(api_key)
+
+    if not api_secret:
+        # Some RouteStack environments accept the API key directly.
+        return str(api_key)
+
+    if mode in ROUTESTACK_AUTH_TOKENS:
+        return ROUTESTACK_AUTH_TOKENS[mode]
+
+    base_url = ROUTESTACK_BASE_URLS[mode]
+    last_error = None
+    login_endpoint_found = False
+
+    login_payloads = [
+        {
+            "username": str(api_key),
+            "password": str(api_secret),
+        },
+        {
+            "api_key": str(api_key),
+            "api_secret": str(api_secret),
+        },
+    ]
+
+    for login_path in ("/mcp/auth/login", "/auth/login"):
+        for login_payload in login_payloads:
+            try:
+                response = requests.post(
+                    f"{base_url}{login_path}",
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                    },
+                    json=login_payload,
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
+            except requests.RequestException as error:
+                raise RuntimeError(
+                    "RouteStack authentication could not be reached. "
+                    f"{type(error).__name__}: {error}"
+                ) from error
+
+            if response.status_code in {404, 405}:
+                last_error = (
+                    f"{login_path} returned HTTP "
+                    f"{response.status_code}"
+                )
+                break
+
+            login_endpoint_found = True
+
+            try:
+                response_payload = response.json()
+            except ValueError:
+                response_payload = {}
+
+            if response.ok:
+                token = (
+                    response_payload.get("access_token")
+                    or response_payload.get("accessToken")
+                    or response_payload.get("token")
+                    or response_payload.get("jwt")
+                )
+
+                if token:
+                    ROUTESTACK_AUTH_TOKENS[mode] = str(token)
+                    return str(token)
+
+                last_error = (
+                    "The login succeeded but no JWT was returned."
+                )
+                continue
+
+            last_error = (
+                response_payload.get("message")
+                or response_payload.get("error")
+                or f"HTTP {response.status_code}"
+            )
+
+    if not login_endpoint_found:
+        # The sandbox can authenticate REST searches directly
+        # with X-API-Key and X-API-Secret instead of a JWT login.
+        return str(api_key)
+
+    raise RuntimeError(
+        "RouteStack authentication failed. Verify that the "
+        "sandbox API key and sandbox API secret are paired. "
+        f"Last response: {last_error}"
+    )
+
+
+def build_routestack_headers(mode):
+    """Build server-side RouteStack headers without logging credentials."""
+
+    api_key = get_secret_value("ROUTESTACK_API_KEY")
+    api_secret = get_secret_value("ROUTESTACK_API_SECRET")
+    partner_token = get_secret_value("ROUTESTACK_PARTNER_TOKEN")
+    bearer_token = authenticate_routestack(mode)
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {bearer_token}",
+        "X-API-Key": str(api_key),
+    }
+
+    if api_secret:
+        headers["X-API-Secret"] = str(api_secret)
+
+    if partner_token:
+        headers["X-Partner-Token"] = str(partner_token)
+        headers["Partner-Token"] = str(partner_token)
+
+    return headers
+
+
+def discover_routestack_paths(mode, resource_name):
+    """Read public OpenAPI paths so minor RouteStack path changes are safe."""
+
+    cache_key = (mode, resource_name)
+    if cache_key in DISCOVERED_PATHS:
+        return DISCOVERED_PATHS[cache_key]
+
+    base_url = ROUTESTACK_BASE_URLS[mode]
+
+    for schema_path in ("/openapi.json", "/docs/openapi.json"):
+        try:
+            response = requests.get(
+                f"{base_url}{schema_path}",
+                timeout=15,
+            )
+            if not response.ok:
+                continue
+
+            paths = response.json().get("paths", {})
+            matches = [
+                path
+                for path, operations in paths.items()
+                if resource_name in path.lower()
+                and "search" in path.lower()
+                and isinstance(operations, dict)
+                and "post" in operations
+            ]
+
+            if matches:
+                DISCOVERED_PATHS[cache_key] = matches
+                return matches
+        except (requests.RequestException, ValueError):
+            continue
+
+    DISCOVERED_PATHS[cache_key] = []
+    return []
+
+
+def post_routestack_search(
+    mode,
+    possible_paths,
+    payload,
+    resource_name,
+):
+    """Call one RouteStack search endpoint with safe path fallback."""
+
+    base_url = ROUTESTACK_BASE_URLS[mode]
+    headers = build_routestack_headers(mode)
+    last_error = None
+    discovered_paths = discover_routestack_paths(
+        mode,
+        resource_name,
+    )
+    paths_to_try = list(
+        dict.fromkeys(discovered_paths + possible_paths)
+    )
+
+    for path in paths_to_try:
+        url = f"{base_url}{path}"
+
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as error:
+            raise RuntimeError(
+                "RouteStack could not be reached. "
+                f"{type(error).__name__}: {error}"
+            ) from error
+
+        if response.status_code in {404, 405}:
+            last_error = (
+                f"{path} returned HTTP {response.status_code}"
+            )
+            continue
+
+        if response.status_code == 401:
+            raise RuntimeError(
+                "RouteStack returned HTTP 401. Verify the API key, "
+                "partner token and sandbox/production mode."
+            )
+
+        if response.status_code == 403:
+            raise RuntimeError(
+                "RouteStack returned HTTP 403. The current key does "
+                "not have access to this pricing environment."
+            )
+
+        if response.status_code == 429:
+            raise RuntimeError(
+                "RouteStack's request limit was reached. Try again "
+                "later or use a cached result."
+            )
+
+        try:
+            response_payload = response.json()
+        except ValueError as error:
+            raise RuntimeError(
+                "RouteStack returned a non-JSON response with "
+                f"HTTP {response.status_code}."
+            ) from error
+
+        if not response.ok:
+            message = response_payload.get(
+                "message",
+                response_payload.get("error", "Unknown API error"),
+            )
+            raise RuntimeError(
+                f"RouteStack returned HTTP {response.status_code}: "
+                f"{message}"
+            )
+
+        return response_payload, path
+
+    raise RuntimeError(
+        "No compatible RouteStack search endpoint was found. "
+        f"Last response: {last_error}"
+    )
+
+
+def find_offer_records(payload):
+    """Locate offer dictionaries across common API response wrappers."""
+
+    preferred_keys = (
+        "offers",
+        "results",
+        "flights",
+        "hotels",
+        "items",
+        "data",
+    )
+
+    if isinstance(payload, list):
+        records = [item for item in payload if isinstance(item, dict)]
+        if records:
+            return records
+
+    if not isinstance(payload, dict):
+        return []
+
+    for key in preferred_keys:
+        value = payload.get(key)
+
+        if isinstance(value, list):
+            records = [item for item in value if isinstance(item, dict)]
+            if records:
+                return records
+
+        if isinstance(value, dict):
+            nested_records = find_offer_records(value)
+            if nested_records:
+                return nested_records
+
+    for value in payload.values():
+        if isinstance(value, (dict, list)):
+            nested_records = find_offer_records(value)
+            if nested_records:
+                return nested_records
+
+    return []
+
+
+def extract_numeric_price(value):
+    """Extract a positive price from scalar or nested price data."""
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if float(value) > 0 else None
+
+    if isinstance(value, str):
+        cleaned = "".join(
+            character
+            for character in value
+            if character.isdigit() or character in {".", "-"}
+        )
+        try:
+            number = float(cleaned)
+            return number if number > 0 else None
+        except ValueError:
+            return None
+
+    if isinstance(value, dict):
+        for key in (
+            "total",
+            "total_price",
+            "totalPrice",
+            "grand_total",
+            "grandTotal",
+            "amount",
+            "value",
+        ):
+            if key in value:
+                price = extract_numeric_price(value[key])
+                if price is not None:
+                    return price
+
+    return None
+
+
+def extract_offer_price(offer):
+    """Read a comparable total from a RouteStack offer."""
+
+    for key in (
+        "total_price",
+        "totalPrice",
+        "grand_total",
+        "grandTotal",
+        "price",
+        "amount",
+        "rate",
+    ):
+        if key in offer:
+            price = extract_numeric_price(offer[key])
+            if price is not None:
+                return price
+
+    return None
+
+
+def extract_booking_url(offer):
+    for key in (
+        "booking_url",
+        "bookingUrl",
+        "deep_link",
+        "deepLink",
+        "checkout_url",
+        "url",
+    ):
+        value = offer.get(key)
+        if isinstance(value, str) and value.startswith("http"):
+            return value
+    return None
+
+
+def choose_lowest_priced_offer(payload):
+    offers = find_offer_records(payload)
+    priced_offers = []
+
+    for offer in offers:
+        price = extract_offer_price(offer)
+        if price is not None:
+            priced_offers.append((price, offer))
+
+    if not priced_offers:
+        raise RuntimeError(
+            "RouteStack returned no offers with a readable price."
+        )
+
+    price, offer = min(priced_offers, key=lambda item: item[0])
+
+    return {
+        "price": round(float(price), 2),
+        "booking_url": extract_booking_url(offer),
+        "provider": offer.get(
+            "provider",
+            offer.get("airline", offer.get("name", "RouteStack")),
+        ),
+        "offer_count": len(priced_offers),
+    }
+
+
+def search_routestack_flight(leg, travelers, mode):
+    payload = {
+        "from": normalize_airport_code(leg["from_airport"]),
+        "to": normalize_airport_code(leg["to_airport"]),
+        "date": str(leg["departure_date"]),
+        "adults": int(travelers),
+        "travelers": int(travelers),
+        "currency": CURRENCY,
+        "tripType": "one_way",
+    }
+
+    response_payload, endpoint = post_routestack_search(
+        mode,
+        ROUTESTACK_FLIGHT_PATHS,
+        payload,
+        resource_name="flight",
+    )
+
+    selected = choose_lowest_priced_offer(response_payload)
+
+    return {
+        "leg_number": int(leg["leg_number"]),
+        "leg_type": leg["leg_type"],
+        "from_city": leg.get("from_city", ""),
+        "to_city": leg.get("to_city", ""),
+        "from_airport": payload["from"],
+        "to_airport": payload["to"],
+        "departure_date": payload["date"],
+        "travelers": int(travelers),
+        "total_price": selected["price"],
+        "provider": selected["provider"],
+        "booking_url": selected["booking_url"],
+        "offer_count": selected["offer_count"],
+        "endpoint": endpoint,
+    }
+
+
+def search_routestack_hotel(destination, travelers, mode):
+    rooms = max(1, math.ceil(int(travelers) / 2))
+    payload = {
+        "destination": destination["destination_name"],
+        "checkIn": str(destination["hotel_check_in"]),
+        "checkOut": str(destination["hotel_check_out"]),
+        "guests": int(travelers),
+        "rooms": rooms,
+        "currency": CURRENCY,
+    }
+
+    response_payload, endpoint = post_routestack_search(
+        mode,
+        ROUTESTACK_HOTEL_PATHS,
+        payload,
+        resource_name="hotel",
+    )
+
+    selected = choose_lowest_priced_offer(response_payload)
+
+    return {
+        "city_key": destination["city_key"],
+        "destination_name": destination["destination_name"],
+        "check_in": payload["checkIn"],
+        "check_out": payload["checkOut"],
+        "nights": int(destination["nights"]),
+        "rooms": rooms,
+        "total_price": selected["price"],
+        "provider": selected["provider"],
+        "booking_url": selected["booking_url"],
+        "offer_count": selected["offer_count"],
+        "endpoint": endpoint,
+    }
+
+
+def generate_routestack_itinerary_pricing(
+    itinerary,
+    travel_legs,
+    traveler_profile,
+    mode,
+):
+    """Price every flight leg and exact hotel stay through RouteStack."""
+
+    travelers = int(traveler_profile["number_of_travelers"])
+    ordered_itinerary = itinerary.sort_values("route_order")
+    ordered_legs = travel_legs.sort_values("leg_number")
+
+    flight_results = [
+        search_routestack_flight(leg, travelers, mode)
+        for _, leg in ordered_legs.iterrows()
+    ]
+
+    hotel_results = [
+        search_routestack_hotel(destination, travelers, mode)
+        for _, destination in ordered_itinerary.iterrows()
+    ]
+
+    # RouteStack supplies flights and hotels. Keep clearly labeled
+    # estimates for local transportation and food/activities.
+    mock_baseline = generate_mock_itinerary_pricing(
+        itinerary,
+        travel_legs,
+        traveler_profile,
+    )
+
+    international_total = round(
+        sum(
+            result["total_price"]
+            for result in flight_results
+            if result["leg_type"]
+            in {"International outbound", "International return"}
+        ),
+        2,
+    )
+
+    internal_transport_total = round(
+        sum(
+            result["total_price"]
+            for result in flight_results
+            if result["leg_type"] == "Between destinations"
+        ),
+        2,
+    )
+
+    hotel_total = round(
+        sum(result["total_price"] for result in hotel_results),
+        2,
+    )
+
+    local_transport_total = float(
+        mock_baseline["local_transport_total"]
+    )
+    food_activity_total = float(
+        mock_baseline["food_activity_total"]
+    )
+
+    estimated_total = round(
+        international_total
+        + internal_transport_total
+        + hotel_total
+        + local_transport_total
+        + food_activity_total,
+        2,
+    )
+
+    return {
+        "pricing_mode": mode,
+        "is_live_price": mode == "live",
+        "price_warning": (
+            "RouteStack flight and hotel inventory with estimated "
+            "local transportation and food/activity allowances. "
+            "Prices may change until booking."
+        ),
+        "currency": CURRENCY,
+        "travelers": travelers,
+        "destination_count": len(ordered_itinerary),
+        "destination_nights": int(ordered_itinerary["nights"].sum()),
+        "route": ordered_itinerary["destination_name"].tolist(),
+        "flight_legs": flight_results,
+        "hotel_stays": hotel_results,
+        "local_transport": mock_baseline["local_transport"],
+        "international_flight_total": international_total,
+        "internal_transport_total": internal_transport_total,
+        "hotel_total": hotel_total,
+        "local_transport_total": local_transport_total,
+        "food_activity_total": food_activity_total,
+        "estimated_total": estimated_total,
+        "generated_at_utc": utc_timestamp(),
+    }
+
+
+# ============================================================
+# SANDBOX AND LIVE SAFETY GATES
+# ============================================================
+
+def generate_sandbox_itinerary_pricing(
+    itinerary,
+    travel_legs,
+    traveler_profile,
+):
+    return generate_routestack_itinerary_pricing(
+        itinerary,
+        travel_legs,
+        traveler_profile,
+        mode="sandbox",
+    )
+
+
+def generate_live_itinerary_pricing(
+    itinerary,
+    travel_legs,
+    traveler_profile,
+):
+    allow_live = str(
+        get_secret_value("ALLOW_LIVE_PRICING", "false")
+    ).lower()
+
+    if allow_live != "true":
+        raise RuntimeError(
+            "Live pricing is blocked. Set "
+            "ALLOW_LIVE_PRICING=true only after sandbox validation."
+        )
+
+    return generate_routestack_itinerary_pricing(
+        itinerary,
+        travel_legs,
+        traveler_profile,
+        mode="live",
+    )
+
+
+# ============================================================
+# MAIN ITINERARY PRICING FUNCTION
+# ============================================================
+
+def price_itinerary(
+    itinerary,
+    travel_legs,
+    traveler_profile,
+    mode="mock",
+    force_refresh=False,
+):
+    ensure_runtime_folders()
+    mode = str(mode).strip().lower()
+
+    if mode not in VALID_MODES:
+        raise ValueError(
+            "Pricing mode must be mock, sandbox or live."
+        )
+
+    validate_itinerary_inputs(
+        itinerary,
+        travel_legs,
+        traveler_profile,
+    )
+
+    parameters = build_itinerary_cache_parameters(
+        itinerary,
+        travel_legs,
+        traveler_profile,
+        mode,
+    )
+
+    cache_key = create_cache_key(parameters)
+    budget = traveler_profile.get("total_budget")
+
+    if not force_refresh:
+        cached_result = load_cached_result(cache_key)
+
+        if cached_result is not None:
+            cached_result = apply_budget(cached_result, budget)
+            cached_result["cache_hit"] = True
+
+            log_pricing_request(
+                search_type="coordinated_itinerary",
+                mode=mode,
+                cache_key=cache_key,
+                cache_hit=True,
+                status="success",
+                details=json.dumps(parameters, default=str),
+            )
+
+            return cached_result
+
+    try:
+        if mode == "mock":
+            result = generate_mock_itinerary_pricing(
+                itinerary,
+                travel_legs,
+                traveler_profile,
+            )
+        elif mode == "sandbox":
+            result = generate_sandbox_itinerary_pricing(
+                itinerary,
+                travel_legs,
+                traveler_profile,
+            )
+        else:
+            result = generate_live_itinerary_pricing(
+                itinerary,
+                travel_legs,
+                traveler_profile,
+            )
+
+        result["cache_key"] = cache_key
+        result["cache_hit"] = False
+
+        # Cache the quote independently from the current budget.
+        result_without_budget = dict(result)
+        result_without_budget.pop("entered_budget", None)
+        result_without_budget.pop("within_budget", None)
+        result_without_budget.pop("budget_remaining", None)
+
+        save_cached_result(
+            cache_key,
+            result_without_budget,
+            parameters=parameters,
+        )
+
+        result = apply_budget(result, budget)
+
+        log_pricing_request(
+            search_type="coordinated_itinerary",
+            mode=mode,
+            cache_key=cache_key,
+            cache_hit=False,
+            status="success",
+            details=json.dumps(parameters, default=str),
+        )
+
+        return result
+
+    except Exception as error:
+        log_pricing_request(
+            search_type="coordinated_itinerary",
+            mode=mode,
+            cache_key=cache_key,
+            cache_hit=False,
+            status="error",
+            details=json.dumps(parameters, default=str),
+            error_message=str(error),
+        )
+
+        raise
+
+
+# ============================================================
+# BACKWARD-COMPATIBLE STANDALONE PRICING
+# ============================================================
+
+def search_destination_price(
+    origin_airport,
+    city_key,
+    departure_date,
+    return_date,
+    travelers,
+    budget=None,
+    mode="mock",
+    force_refresh=False,
+):
+    """
+    Preserve the earlier standalone comparison while the app
+    transitions to coordinated itinerary pricing.
+    """
+    if mode != "mock":
+        raise NotImplementedError(
+            "Standalone sandbox/live pricing is not connected."
+        )
+
+    destination = get_destination_airport(city_key)
+    departure_date = parse_date(departure_date)
+    return_date = parse_date(return_date)
+    travelers = int(travelers)
+    nights = (return_date - departure_date).days
+
+    if nights < 1:
+        raise ValueError("Return date must follow departure date.")
+
+    rooms = max(1, math.ceil(travelers / 2))
+    season = calculate_season_factor(departure_date)
+
+    flight_per_person = round(
+        stable_number(
+            f"standalone-flight-{origin_airport}-{city_key}-"
+            f"{departure_date}-{return_date}",
+            420,
+            1050,
+        )
+        * season,
+        2,
+    )
+
+    hotel_nightly = round(
+        stable_number(
+            f"standalone-hotel-{city_key}-{departure_date}",
+            90,
+            285,
+        )
+        * season,
+        2,
+    )
+
+    total_flight = round(flight_per_person * travelers, 2)
+    total_hotel = round(hotel_nightly * nights * rooms, 2)
+    local_transport = round(25 * travelers * nights, 2)
+    estimated_total = round(
+        total_flight + total_hotel + local_transport,
+        2,
+    )
+
+    result = {
+        "pricing_mode": "mock",
+        "is_live_price": False,
+        "destination_name": destination["destination_name"],
+        "city_key": city_key,
+        "origin_airport": normalize_airport_code(origin_airport),
+        "destination_airport": destination[
+            "primary_airport_code"
+        ],
+        "departure_date": departure_date.isoformat(),
+        "return_date": return_date.isoformat(),
+        "trip_nights": nights,
+        "travelers": travelers,
+        "flight_price_per_person": flight_per_person,
+        "total_flight_price": total_flight,
+        "hotel_price_per_room_night": hotel_nightly,
+        "total_hotel_price": total_hotel,
+        "estimated_local_transport": local_transport,
+        "estimated_total": estimated_total,
+        "cache_hit": False,
+    }
+
+    return apply_budget(result, budget)
+
+
+def price_recommended_destinations(
+    recommendations,
+    traveler_profile,
+    number_of_destinations=3,
+    mode="mock",
+):
+    results = []
+
+    for _, destination in recommendations.head(
+        number_of_destinations
+    ).iterrows():
+        result = search_destination_price(
+            origin_airport=traveler_profile["departure_airport"],
+            city_key=destination["city_key"],
+            departure_date=traveler_profile["start_date"],
+            return_date=traveler_profile["end_date"],
+            travelers=traveler_profile["number_of_travelers"],
+            budget=traveler_profile["total_budget"],
+            mode=mode,
+        )
+
+        result["recommendation_rank"] = destination[
+            "recommendation_rank"
+        ]
+        result["match_percentage"] = destination[
+            "match_percentage"
+        ]
+        results.append(result)
+
+    return pd.DataFrame(results)
+
+
+if __name__ == "__main__":
+    print(
+        "Pricing module loaded. Test coordinated itinerary "
+        "pricing through the Streamlit app after integration."
+    )
