@@ -215,7 +215,24 @@ def optimize_destination_order(
     stronger recommendations tend to appear earlier.
     """
     if len(selected_destinations) <= 1:
-        return selected_destinations.copy()
+        optimized_destinations = (
+            selected_destinations.copy()
+            .reset_index(drop=True)
+        )
+
+        # Downstream itinerary, date, airport, and pricing code
+        # always sorts on route_order and reads the route distance.
+        # A one-city itinerary has no internal travel distance, but it
+        # still needs the same schema as a multi-city itinerary.
+        optimized_destinations["route_order"] = np.arange(
+            1,
+            len(optimized_destinations) + 1,
+        )
+        optimized_destinations[
+            "estimated_internal_distance_km"
+        ] = 0.0
+
+        return optimized_destinations
 
     destination_records = (
         selected_destinations.to_dict(

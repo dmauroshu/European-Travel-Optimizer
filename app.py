@@ -7,11 +7,19 @@ import pandas as pd
 import streamlit as st
 
 from src.recommendation import recommend_destinations
-from src.pricing import price_recommended_destinations
 from src.itinerary import (
     build_itinerary,
     calculate_available_destination_nights,
     determine_destination_count,
+)
+from src.pricing import price_itinerary
+from src.database import (
+    save_feedback,
+    save_image_rankings,
+    save_itinerary,
+    save_recommendations,
+    start_or_update_session,
+    update_session_status,
 )
 
 
@@ -286,6 +294,12 @@ default_session_values = {
     "final_upv": None,
     "mock_pricing_results": None,
     "itinerary_approved": False,
+    "database_session_id": None,
+    "database_last_error": None,
+    "recommendations_saved": False,
+    "itinerary_saved": False,
+    "feedback_saved": False,
+    "itinerary_pricing_result": None,
 }
 
 for key, default_value in (
@@ -310,15 +324,129 @@ def reset_application():
 
 
 # --------------------------------------------------
+# Database logging helpers
+# --------------------------------------------------
+
+def record_database_error(action, error):
+    """Remember a logging error without stopping the trip workflow."""
+
+    st.session_state.database_last_error = (
+        f"{action}: {type(error).__name__}: {error}"
+    )
+
+
+def ensure_database_session():
+    """Create one database session and reuse it across reruns."""
+
+    try:
+        session_id = start_or_update_session(
+            st.session_state.traveler_profile,
+            st.session_state.database_session_id,
+        )
+        st.session_state.database_session_id = session_id
+        st.session_state.database_last_error = None
+        return session_id
+    except Exception as error:
+        record_database_error("Saving traveler session", error)
+        return None
+
+
+def build_ranking_records(round_number, rankings):
+    """Attach available image metadata to ranking records."""
+
+    records = []
+
+    if round_number in (1, 2):
+        manifest = selection_manifest.copy()
+        id_column = "image_id"
+        manifest = manifest[
+            manifest["round"] == round_number
+        ]
+    else:
+        manifest = adaptive_manifest.copy()
+        id_column = "candidate_id"
+
+    manifest["database_candidate_id"] = (
+        manifest[id_column].astype(str)
+    )
+
+    for candidate_id, ranking in rankings.items():
+        matching = manifest[
+            manifest["database_candidate_id"]
+            == str(candidate_id)
+        ]
+
+        metadata = (
+            matching.iloc[0].to_dict()
+            if not matching.empty
+            else {}
+        )
+
+        records.append(
+            {
+                "round_number": round_number,
+                "candidate_id": str(candidate_id),
+                "ranking": int(ranking),
+                "cluster_number": metadata.get("cluster"),
+                "city": metadata.get("city"),
+                "original_category": metadata.get(
+                    "original_category"
+                ),
+            }
+        )
+
+    return records
+
+
+def log_ranking_round(round_number, rankings):
+    """Save a ranking round and allow the interface to continue on failure."""
+
+    session_id = (
+        st.session_state.database_session_id
+        or ensure_database_session()
+    )
+
+    if not session_id:
+        return False
+
+    try:
+        saved = save_image_rankings(
+            session_id,
+            build_ranking_records(round_number, rankings),
+        )
+        if saved:
+            update_session_status(
+                session_id,
+                f"image_round_{round_number}_completed",
+            )
+            st.session_state.database_last_error = None
+        return saved
+    except Exception as error:
+        record_database_error(
+            f"Saving image round {round_number}",
+            error,
+        )
+        return False
+
+
+# --------------------------------------------------
 # Preference-vector functions
 # --------------------------------------------------
 
 RANK_TO_WEIGHT = {
-    1: 4.0,
-    2: 3.0,
-    3: 2.0,
-    4: 1.0,
+    1: 1.00,
+    2: 0.45,
+    3: 0.15,
+    4: 0.00,
 }
+
+# CLIP cosine similarities above this value normally
+# represent the same scene, viewpoint or a very close visual.
+NEAR_DUPLICATE_THRESHOLD = 0.94
+
+# Balance personalization with variety during Round 3.
+ADAPTIVE_RELEVANCE_WEIGHT = 0.75
+ADAPTIVE_DIVERSITY_WEIGHT = 0.25
 
 
 def normalize_vector(vector):
@@ -483,16 +611,17 @@ def select_adaptive_candidates(
     number_to_select=4,
 ):
     """
-    Choose images similar to the preliminary UPV while
-    preserving variety across clusters and cities.
+    Choose personalized Round 3 images while removing
+    visually near-duplicate scenes and preserving variety
+    across categories, clusters and cities.
     """
-    similarities = cosine_similarity_to_matrix(
+    relevance_scores = cosine_similarity_to_matrix(
         preliminary_upv,
         adaptive_embeddings,
     )
 
     candidates = adaptive_manifest.copy()
-    candidates["cosine_similarity"] = similarities
+    candidates["cosine_similarity"] = relevance_scores
 
     # Build a set containing all eight images already shown
     # during Rounds 1 and 2. Their interface copies may have
@@ -520,10 +649,70 @@ def select_adaptive_candidates(
         )
     ].copy()
 
+    # Normalize both embedding matrices so their dot product
+    # is cosine similarity. This detects different files that
+    # depict essentially the same skyline, street or viewpoint.
+    fixed_norms = np.linalg.norm(
+        selection_embeddings,
+        axis=1,
+        keepdims=True,
+    )
+
+    normalized_fixed_embeddings = (
+        selection_embeddings
+        / np.where(
+            fixed_norms == 0,
+            1,
+            fixed_norms,
+        )
+    )
+
+    adaptive_norms = np.linalg.norm(
+        adaptive_embeddings,
+        axis=1,
+        keepdims=True,
+    )
+
+    normalized_adaptive_embeddings = (
+        adaptive_embeddings
+        / np.where(
+            adaptive_norms == 0,
+            1,
+            adaptive_norms,
+        )
+    )
+
+    maximum_similarity_to_fixed = (
+        normalized_adaptive_embeddings
+        @ normalized_fixed_embeddings.T
+    ).max(axis=1)
+
+    # Some exact filename duplicates may already have been
+    # removed from ``candidates``. Use each remaining row's
+    # original adaptive embedding index instead of assigning
+    # the full unfiltered 48-value array to a shorter frame.
+    candidate_embedding_indices = (
+        candidates["adaptive_array_index"]
+        .astype(int)
+        .to_numpy()
+    )
+
+    candidates["similarity_to_fixed_rounds"] = (
+        maximum_similarity_to_fixed[
+            candidate_embedding_indices
+        ]
+    )
+
+    candidates = candidates[
+        candidates["similarity_to_fixed_rounds"]
+        < NEAR_DUPLICATE_THRESHOLD
+    ].copy()
+
     if len(candidates) < number_to_select:
         raise ValueError(
-            "Fewer than four unused adaptive images remain "
-            "after excluding images from Rounds 1 and 2."
+            "Fewer than four visually distinct adaptive "
+            "images remain. Rebuild the adaptive pool with "
+            "additional candidates."
         )
 
     candidates = candidates.sort_values(
@@ -533,25 +722,62 @@ def select_adaptive_candidates(
 
     selected_rows = []
     selected_ids = set()
-    selected_clusters = set()
-    selected_cities = set()
 
-    def add_candidates(
+    def candidate_text(candidate, column):
+        value = str(candidate.get(column, ""))
+
+        if value.lower() == "nan":
+            return ""
+
+        return value
+
+    def choose_next_candidate(
+        require_new_category,
         require_new_cluster,
         require_new_city,
+        duplicate_threshold,
     ):
+        best_candidate = None
+        best_selection_score = None
+
+        selected_categories = {
+            candidate_text(row, "original_category")
+            for row in selected_rows
+        }
+
+        selected_clusters = {
+            candidate_text(row, "cluster")
+            for row in selected_rows
+        }
+
+        selected_cities = {
+            candidate_text(row, "city")
+            for row in selected_rows
+        }
+
         for _, candidate in candidates.iterrows():
-            candidate_id = int(
-                candidate["candidate_id"]
-            )
-            cluster = str(candidate.get("cluster", ""))
-            city = str(candidate.get("city", ""))
+            candidate_id = int(candidate["candidate_id"])
 
             if candidate_id in selected_ids:
                 continue
 
+            category = candidate_text(
+                candidate,
+                "original_category",
+            )
+            cluster = candidate_text(candidate, "cluster")
+            city = candidate_text(candidate, "city")
+
+            if (
+                require_new_category
+                and category
+                and category in selected_categories
+            ):
+                continue
+
             if (
                 require_new_cluster
+                and cluster
                 and cluster in selected_clusters
             ):
                 continue
@@ -559,29 +785,102 @@ def select_adaptive_candidates(
             if (
                 require_new_city
                 and city
-                and city != "nan"
                 and city in selected_cities
             ):
                 continue
 
-            selected_rows.append(candidate)
-            selected_ids.add(candidate_id)
-            selected_clusters.add(cluster)
+            array_index = int(
+                candidate["adaptive_array_index"]
+            )
 
-            if city and city != "nan":
-                selected_cities.add(city)
+            if selected_rows:
+                selected_array_indices = [
+                    int(row["adaptive_array_index"])
+                    for row in selected_rows
+                ]
 
-            if len(selected_rows) == number_to_select:
-                return True
+                similarities_to_selected = (
+                    normalized_adaptive_embeddings[array_index]
+                    @ normalized_adaptive_embeddings[
+                        selected_array_indices
+                    ].T
+                )
 
-        return False
+                redundancy = float(
+                    np.max(similarities_to_selected)
+                )
+            else:
+                redundancy = 0.0
 
-    # Start with unique clusters and unique cities.
-    if not add_candidates(True, True):
-        # Relax city uniqueness but preserve cluster variety.
-        if not add_candidates(True, False):
-            # Final fallback: use the highest remaining scores.
-            add_candidates(False, False)
+            if redundancy >= duplicate_threshold:
+                continue
+
+            relevance = float(
+                candidate["cosine_similarity"]
+            )
+
+            selection_score = (
+                ADAPTIVE_RELEVANCE_WEIGHT * relevance
+                - ADAPTIVE_DIVERSITY_WEIGHT * redundancy
+            )
+
+            if (
+                best_selection_score is None
+                or selection_score > best_selection_score
+            ):
+                best_selection_score = selection_score
+                best_candidate = candidate
+
+        if best_candidate is None:
+            return False
+
+        selected_rows.append(best_candidate)
+        selected_ids.add(
+            int(best_candidate["candidate_id"])
+        )
+
+        return True
+
+    # Select one image at a time. Begin with strict diversity,
+    # then relax category/cluster rules only when necessary.
+    while len(selected_rows) < number_to_select:
+        selected = choose_next_candidate(
+            require_new_category=True,
+            require_new_cluster=True,
+            require_new_city=True,
+            duplicate_threshold=NEAR_DUPLICATE_THRESHOLD,
+        )
+
+        if not selected:
+            selected = choose_next_candidate(
+                require_new_category=True,
+                require_new_cluster=False,
+                require_new_city=True,
+                duplicate_threshold=NEAR_DUPLICATE_THRESHOLD,
+            )
+
+        if not selected:
+            selected = choose_next_candidate(
+                require_new_category=False,
+                require_new_cluster=False,
+                require_new_city=True,
+                duplicate_threshold=NEAR_DUPLICATE_THRESHOLD,
+            )
+
+        if not selected:
+            selected = choose_next_candidate(
+                require_new_category=False,
+                require_new_cluster=False,
+                require_new_city=False,
+                duplicate_threshold=0.97,
+            )
+
+        if not selected:
+            raise ValueError(
+                "The adaptive pool does not contain four "
+                "sufficiently distinct images. Rebuild it "
+                "with more candidates per cluster."
+            )
 
     return [
         int(row["candidate_id"])
@@ -643,15 +942,27 @@ st.markdown(
     .subtitle {
         color: #64748b;
         font-size: 1.1rem;
+        margin-bottom: 0.35rem;
+    }
+
+    .creator-credit {
+        color: #94a3b8;
+        font-size: 0.95rem;
+        font-weight: 500;
         margin-bottom: 1.5rem;
     }
 
     .stage-box {
-        background-color: #eff6ff;
-        border: 1px solid #bfdbfe;
+        background-color: rgba(59, 130, 246, 0.12);
+        border: 1px solid rgba(96, 165, 250, 0.55);
         border-radius: 10px;
         padding: 1rem;
         margin-bottom: 1.5rem;
+        color: var(--text-color);
+    }
+
+    .stage-box strong {
+        color: var(--text-color);
     }
 
     .summary-box {
@@ -691,6 +1002,15 @@ st.markdown(
     "</div>",
     unsafe_allow_html=True,
 )
+
+if st.session_state.stage == 1:
+    st.markdown(
+        '<div class="creator-credit">'
+        "Created by Dominic Mauro, Data Analytics Student "
+        "at Seton Hill University"
+        "</div>",
+        unsafe_allow_html=True,
+    )
 
 
 # --------------------------------------------------
@@ -744,6 +1064,21 @@ with st.sidebar:
     st.progress(
         min(progress_value, 1.0)
     )
+
+    st.divider()
+
+    if st.session_state.database_session_id:
+        st.success("Session logging active")
+        st.caption(
+            "Anonymous session: "
+            f"{st.session_state.database_session_id[:8]}…"
+        )
+    elif st.session_state.database_last_error:
+        st.warning("Database logging is currently unavailable.")
+
+    if st.session_state.database_last_error:
+        with st.expander("Logging details"):
+            st.code(st.session_state.database_last_error)
 
     st.divider()
 
@@ -930,78 +1265,92 @@ def display_adaptive_ranking_round():
     rankings = {}
 
     with st.form("adaptive_round_3_form"):
-        columns = st.columns(4)
+        selected_records = list(
+            selected_images.iterrows()
+        )
 
-        for column, (_, record) in zip(
-            columns,
-            selected_images.iterrows(),
+        for row_start in range(
+            0,
+            len(selected_records),
+            2,
         ):
-            candidate_id = int(
-                record["candidate_id"]
-            )
-            ranking_key = str(candidate_id)
-            asset_path = (
-                PROJECT_ROOT
-                / record["image_path"]
-            )
+            columns = st.columns(2)
 
-            saved_rank = (
-                st.session_state.round_3_rankings.get(
-                    ranking_key
+            for column, (
+                display_index,
+                (_, record),
+            ) in zip(
+                columns,
+                enumerate(
+                    selected_records[
+                        row_start:row_start + 2
+                    ],
+                    start=row_start,
+                ),
+            ):
+                candidate_id = int(
+                    record["candidate_id"]
                 )
-            )
-
-            options = [
-                "Choose a rank",
-                1,
-                2,
-                3,
-                4,
-            ]
-
-            default_index = (
-                options.index(saved_rank)
-                if saved_rank in [1, 2, 3, 4]
-                else 0
-            )
-
-            with column:
-                if asset_path.exists():
-                    st.image(
-                        str(asset_path),
-                        use_container_width=True,
-                    )
-                else:
-                    st.error(
-                        "Image file missing:\n"
-                        f"{asset_path.name}"
-                    )
-
-                city = str(
-                    record.get("city", "Travel scene")
-                ).replace("_", " ").title()
-
-                category = str(
-                    record.get(
-                        "original_category",
-                        "",
-                    )
-                ).replace("_", " ").title()
-
-                st.markdown(f"**{city}**")
-
-                if category and category != "Nan":
-                    st.caption(category)
-
-                rankings[ranking_key] = st.selectbox(
-                    "Your ranking",
-                    options=options,
-                    index=default_index,
-                    key=(
-                        "round_3_"
-                        f"{candidate_id}_ranking"
-                    ),
+                ranking_key = str(candidate_id)
+                asset_path = (
+                    PROJECT_ROOT
+                    / record["image_path"]
                 )
+
+                saved_rank = (
+                    st.session_state.round_3_rankings.get(
+                        ranking_key
+                    )
+                )
+
+                options = [
+                    "Choose a rank",
+                    1,
+                    2,
+                    3,
+                    4,
+                ]
+
+                default_index = (
+                    options.index(saved_rank)
+                    if saved_rank in [1, 2, 3, 4]
+                    else 0
+                )
+
+                with column:
+                    if asset_path.exists():
+                        st.image(
+                            str(asset_path),
+                            use_container_width=True,
+                        )
+                    else:
+                        st.error(
+                            "Image file missing:\n"
+                            f"{asset_path.name}"
+                        )
+
+                    option_letter = chr(
+                        ord("A") + display_index
+                    )
+
+                    st.markdown(
+                        f"**Option {option_letter}**"
+                    )
+
+                    st.caption(
+                        "Rank the visual atmosphere; "
+                        "the destination is hidden."
+                    )
+
+                    rankings[ranking_key] = st.selectbox(
+                        "Your ranking",
+                        options=options,
+                        index=default_index,
+                        key=(
+                            "round_3_"
+                            f"{candidate_id}_ranking"
+                        ),
+                    )
 
         submitted = st.form_submit_button(
             "Create My Final Preference Profile",
@@ -1122,6 +1471,58 @@ if st.session_state.stage == 1:
                     ),
                     step=1,
                 )
+            )
+
+            cabin_options = [
+                "Economy",
+                "Business",
+                "First",
+            ]
+
+            saved_cabin_preference = saved_profile.get(
+                "cabin_preference",
+                "Economy",
+            )
+
+            if saved_cabin_preference not in cabin_options:
+                saved_cabin_preference = "Economy"
+
+            cabin_preference = st.selectbox(
+                "Cabin preference",
+                options=cabin_options,
+                index=cabin_options.index(
+                    saved_cabin_preference
+                ),
+                help=(
+                    "RouteStack requires the traveler to select "
+                    "Economy, Business or First before searching."
+                ),
+            )
+
+            lodging_options = [
+                "Hostel / lowest cost",
+                "Budget hotel",
+                "Moderate hotel",
+            ]
+
+            saved_lodging_preference = saved_profile.get(
+                "lodging_preference",
+                "Hostel / lowest cost",
+            )
+
+            if saved_lodging_preference not in lodging_options:
+                saved_lodging_preference = "Hostel / lowest cost"
+
+            lodging_preference = st.selectbox(
+                "Lodging preference",
+                options=lodging_options,
+                index=lodging_options.index(
+                    saved_lodging_preference
+                ),
+                help=(
+                    "This controls estimated lodging when live "
+                    "RouteStack hotel inventory is unavailable."
+                ),
             )
 
         with right_column:
@@ -1331,6 +1732,10 @@ if st.session_state.stage == 1:
                         int(total_budget),
                     "number_of_travelers":
                         int(number_of_travelers),
+                    "cabin_preference":
+                        cabin_preference,
+                    "lodging_preference":
+                        lodging_preference,
                     "start_date":
                         start_date.isoformat(),
                     "end_date":
@@ -1349,8 +1754,20 @@ if st.session_state.stage == 1:
                         notes.strip(),
                 }
 
+                st.session_state.recommendations_saved = False
+                st.session_state.itinerary_saved = False
+                st.session_state.feedback_saved = False
+
+                # Create one anonymous database session now.
+                # A database outage never blocks the traveler.
+                ensure_database_session()
+
                 st.session_state[
                     "mock_pricing_results"
+                ] = None
+
+                st.session_state[
+                    "itinerary_pricing_result"
                 ] = None
 
                 st.session_state[
@@ -1401,6 +1818,8 @@ elif st.session_state.stage == 2:
             1,
             round_1_results,
         )
+
+        log_ranking_round(1, round_1_results)
 
         move_to_stage(3)
 
@@ -1493,6 +1912,12 @@ elif st.session_state.stage == 3:
             "final_upv"
         ] = None
 
+        st.session_state.recommendations_saved = False
+        st.session_state.itinerary_saved = False
+        st.session_state.itinerary_pricing_result = None
+
+        log_ranking_round(2, round_2_results)
+
         move_to_stage(4)
 
     if st.button(
@@ -1564,6 +1989,12 @@ elif st.session_state.stage == 4:
         st.session_state.final_upv = (
             normalize_vector(final_upv)
         )
+
+        st.session_state.recommendations_saved = False
+        st.session_state.itinerary_saved = False
+        st.session_state.itinerary_pricing_result = None
+
+        log_ranking_round(3, round_3_results)
 
         move_to_stage(5)
 
@@ -1749,6 +2180,72 @@ elif st.session_state.stage == 6:
         st.session_state.traveler_profile
     )
 
+    if not st.session_state.recommendations_saved:
+        recommendation_records = []
+
+        for _, destination in recommendations.iterrows():
+            recommendation_records.append(
+                {
+                    "recommendation_rank": destination[
+                        "recommendation_rank"
+                    ],
+                    "destination": destination[
+                        "destination_name"
+                    ],
+                    "visual_score": destination.get(
+                        "visual_score"
+                    ),
+                    "interest_score": destination.get(
+                        "interest_score"
+                    ),
+                    "must_see_adjustment": (
+                        1.0
+                        if bool(destination.get("is_must_visit", False))
+                        else 0.0
+                    ),
+                    "budget_adjustment": None,
+                    "final_score": (
+                        float(destination["match_percentage"])
+                        / 100.0
+                    ),
+                    "score_components": {
+                        "context_score": destination.get(
+                            "context_score"
+                        ),
+                        "match_percentage": destination.get(
+                            "match_percentage"
+                        ),
+                        "is_must_visit": bool(
+                            destination.get("is_must_visit", False)
+                        ),
+                    },
+                }
+            )
+
+        try:
+            session_id = (
+                st.session_state.database_session_id
+                or ensure_database_session()
+            )
+            if session_id:
+                st.session_state.recommendations_saved = (
+                    save_recommendations(
+                        session_id,
+                        recommendation_records,
+                    )
+                )
+                if st.session_state.recommendations_saved:
+                    update_session_status(
+                        session_id,
+                        "recommendations_created",
+                    )
+                    st.session_state.database_last_error = None
+        except Exception as error:
+            record_database_error(
+                "Saving recommendations",
+                error,
+            )
+
     traveler_name = traveler_profile.get(
         "traveler_name",
         "Traveler",
@@ -1918,196 +2415,11 @@ elif st.session_state.stage == 6:
                     ),
                 )
 
-    st.subheader(
-        "Optional standalone price comparison — prototype"
+    st.info(
+        "Pricing will be calculated after the coordinated "
+        "itinerary is built, using the exact dates and number "
+        "of nights assigned to each destination."
     )
-
-    st.write(
-        "Test the pricing interface using simulated prices "
-        "for your three highest-ranked destinations."
-    )
-
-    st.warning(
-        "Mock prices are generated for development and are "
-        "not live fares or booking quotes. Each destination "
-        "is priced as a separate round trip for your full "
-        "date range; these totals are not yet a combined "
-        "multi-city itinerary."
-    )
-
-    if st.button(
-        "Check Mock Prices for Top 3 Destinations",
-        type="primary",
-        use_container_width=True,
-    ):
-        try:
-            with st.spinner(
-                "Generating mock flight and hotel prices..."
-            ):
-                mock_results = (
-                    price_recommended_destinations(
-                        recommendations=recommendations,
-                        traveler_profile=traveler_profile,
-                        number_of_destinations=min(
-                            3,
-                            len(recommendations),
-                        ),
-                        mode="mock",
-                    )
-                )
-
-            # Recalculate affordability using the current
-            # session budget. This prevents an older cached
-            # search from retaining an outdated budget value.
-            current_budget = float(
-                traveler_profile["total_budget"]
-            )
-
-            mock_results["entered_budget"] = (
-                current_budget
-            )
-
-            mock_results["within_budget"] = (
-                mock_results["estimated_total"]
-                <= current_budget
-            )
-
-            mock_results["budget_remaining"] = (
-                current_budget
-                - mock_results["estimated_total"]
-            ).round(2)
-
-            st.session_state.mock_pricing_results = (
-                mock_results.to_dict(
-                    orient="records"
-                )
-            )
-
-        except Exception as error:
-            st.error(
-                "Mock pricing could not be completed: "
-                f"{error}"
-            )
-
-    if st.session_state.mock_pricing_results:
-        mock_results = pd.DataFrame(
-            st.session_state.mock_pricing_results
-        )
-
-        st.success(
-            "Mock pricing completed without using any "
-            "RouteStack API calls."
-        )
-
-        for _, price_result in mock_results.iterrows():
-            with st.container(border=True):
-                heading_column, total_column = st.columns(
-                    [4, 1]
-                )
-
-                with heading_column:
-                    st.markdown(
-                        f"### {price_result['destination_name']}"
-                    )
-
-                    st.caption(
-                        f"{price_result['origin_airport']} → "
-                        f"{price_result['destination_airport']} · "
-                        f"{int(price_result['trip_nights'])} nights · "
-                        f"{int(price_result['travelers'])} traveler(s)"
-                    )
-
-                with total_column:
-                    st.metric(
-                        "Mock total",
-                        f"${price_result['estimated_total']:,.2f}",
-                    )
-
-                price_columns = st.columns(4)
-
-                with price_columns[0]:
-                    st.metric(
-                        "Flights",
-                        f"${price_result['total_flight_price']:,.2f}",
-                    )
-
-                with price_columns[1]:
-                    st.metric(
-                        "Hotels",
-                        f"${price_result['total_hotel_price']:,.2f}",
-                    )
-
-                with price_columns[2]:
-                    st.metric(
-                        "Local transport",
-                        f"${price_result['estimated_local_transport']:,.2f}",
-                    )
-
-                with price_columns[3]:
-                    budget_remaining = float(
-                        price_result["budget_remaining"]
-                    )
-
-                    st.metric(
-                        "Budget remaining",
-                        f"${budget_remaining:,.2f}",
-                        delta=(
-                            "Within budget"
-                            if bool(
-                                price_result["within_budget"]
-                            )
-                            else "Over budget"
-                        ),
-                        delta_color=(
-                            "normal"
-                            if bool(
-                                price_result["within_budget"]
-                            )
-                            else "inverse"
-                        ),
-                    )
-
-                cache_message = (
-                    "Loaded from cache"
-                    if bool(price_result["cache_hit"])
-                    else "New mock estimate saved to cache"
-                )
-
-                st.caption(
-                    f"{cache_message}. Simulated values only."
-                )
-
-        pricing_table = mock_results[
-            [
-                "destination_name",
-                "destination_airport",
-                "match_percentage",
-                "total_flight_price",
-                "total_hotel_price",
-                "estimated_local_transport",
-                "estimated_total",
-                "within_budget",
-                "cache_hit",
-            ]
-        ].copy()
-
-        pricing_table.columns = [
-            "Destination",
-            "Airport",
-            "Recommendation Match (%)",
-            "Mock Flights ($)",
-            "Mock Hotels ($)",
-            "Mock Local Transport ($)",
-            "Mock Total ($)",
-            "Within Budget",
-            "Cache Hit",
-        ]
-
-        st.dataframe(
-            pricing_table,
-            hide_index=True,
-            use_container_width=True,
-        )
 
     st.subheader("All destination scores")
 
@@ -2427,12 +2739,190 @@ elif st.session_state.stage == 7:
             "using the exact dates shown above."
         )
 
-    st.warning(
-        "Pricing for this coordinated itinerary is not yet "
-        "enabled. The earlier mock-price comparison treats "
-        "each city as a separate full trip and should not be "
-        "interpreted as the total for this itinerary."
-    )
+    st.subheader("Coordinated trip pricing")
+
+    pricing_mode = str(
+        st.secrets.get("ROUTESTACK_MODE", "sandbox")
+    ).strip().lower()
+
+    if pricing_mode not in {"sandbox", "live"}:
+        pricing_mode = "sandbox"
+
+    expected_searches = len(travel_legs) + len(itinerary)
+
+    if pricing_mode == "sandbox":
+        st.info(
+            "Sandbox mode is active. RouteStack will return "
+            "test inventory using the exact route, dates and "
+            "hotel nights without consuming live-call credits."
+        )
+        pricing_button_label = "Check RouteStack Sandbox Prices"
+    else:
+        st.warning(
+            "Live pricing mode is active. Clicking the button "
+            f"may make up to {expected_searches} RouteStack "
+            "searches unless a matching quote is cached."
+        )
+        pricing_button_label = "Check Live RouteStack Prices"
+
+    if st.button(
+        pricing_button_label,
+        type="primary",
+        use_container_width=True,
+    ):
+        try:
+            with st.spinner(
+                "Searching coordinated flights and hotels..."
+            ):
+                st.session_state.itinerary_pricing_result = (
+                    price_itinerary(
+                        itinerary=itinerary,
+                        travel_legs=travel_legs,
+                        traveler_profile=(
+                            st.session_state.traveler_profile
+                        ),
+                        mode=pricing_mode,
+                        force_refresh=False,
+                    )
+                )
+
+        except Exception as error:
+            st.session_state.itinerary_pricing_result = None
+            st.error(
+                "RouteStack pricing could not be completed: "
+                f"{error}"
+            )
+
+    pricing_result = st.session_state.itinerary_pricing_result
+
+    if pricing_result:
+        source_label = (
+            "Live RouteStack inventory"
+            if pricing_result.get("is_live_price")
+            else "RouteStack sandbox inventory"
+        )
+
+        if pricing_result.get("cache_hit"):
+            source_label += " · loaded from cache"
+
+        st.success(source_label)
+        st.caption(pricing_result.get("price_warning", ""))
+
+        price_columns = st.columns(5)
+
+        with price_columns[0]:
+            st.metric(
+                "International flights",
+                f"${pricing_result['international_flight_total']:,.2f}",
+            )
+
+        with price_columns[1]:
+            st.metric(
+                "Between-city travel",
+                f"${pricing_result['internal_transport_total']:,.2f}",
+            )
+
+        with price_columns[2]:
+            st.metric(
+                "Hotels",
+                f"${pricing_result['hotel_total']:,.2f}",
+            )
+
+        with price_columns[3]:
+            st.metric(
+                "Local + activities",
+                (
+                    f"${pricing_result['local_transport_total'] + pricing_result['food_activity_total']:,.2f}"
+                ),
+            )
+
+        with price_columns[4]:
+            st.metric(
+                "Estimated trip total",
+                f"${pricing_result['estimated_total']:,.2f}",
+                delta=(
+                    f"${pricing_result['budget_remaining']:,.2f} remaining"
+                    if pricing_result.get("within_budget")
+                    else f"${abs(pricing_result['budget_remaining']):,.2f} over budget"
+                ),
+                delta_color=(
+                    "normal"
+                    if pricing_result.get("within_budget")
+                    else "inverse"
+                ),
+            )
+
+        flight_rows = pricing_result.get(
+            "flight_legs",
+            pricing_result.get("internal_legs", []),
+        )
+
+        if flight_rows:
+            st.markdown("#### Flight results")
+            flight_table = pd.DataFrame(flight_rows)
+            flight_columns = [
+                column
+                for column in [
+                    "leg_number",
+                    "from_airport",
+                    "to_airport",
+                    "departure_date",
+                    "provider",
+                    "total_price",
+                    "booking_url",
+                ]
+                if column in flight_table.columns
+            ]
+            st.dataframe(
+                flight_table[flight_columns],
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "booking_url": st.column_config.LinkColumn(
+                        "Booking link"
+                    ),
+                    "total_price": st.column_config.NumberColumn(
+                        "Total price",
+                        format="$%.2f",
+                    ),
+                },
+            )
+
+        hotel_rows = pricing_result.get("hotel_stays", [])
+
+        if hotel_rows:
+            st.markdown("#### Hotel results")
+            hotel_table = pd.DataFrame(hotel_rows)
+            hotel_columns = [
+                column
+                for column in [
+                    "destination_name",
+                    "check_in",
+                    "check_out",
+                    "nights",
+                    "rooms",
+                    "accommodation_type",
+                    "pricing_unit",
+                    "provider",
+                    "total_price",
+                    "booking_url",
+                ]
+                if column in hotel_table.columns
+            ]
+            st.dataframe(
+                hotel_table[hotel_columns],
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    "booking_url": st.column_config.LinkColumn(
+                        "Booking link"
+                    ),
+                    "total_price": st.column_config.NumberColumn(
+                        "Stay total",
+                        format="$%.2f",
+                    ),
+                },
+            )
 
     approval_column, back_column = st.columns(2)
 
@@ -2444,16 +2934,156 @@ elif st.session_state.stage == 7:
         ):
             st.session_state.itinerary_approved = True
 
+            try:
+                session_id = (
+                    st.session_state.database_session_id
+                    or ensure_database_session()
+                )
+
+                if session_id:
+                    route_records = (
+                        itinerary.sort_values("route_order")
+                        .to_dict(orient="records")
+                    )
+
+                    nights_by_destination = {
+                        str(row["destination_name"]): int(row["nights"])
+                        for _, row in itinerary.iterrows()
+                    }
+
+                    pricing_details = (
+                        st.session_state.itinerary_pricing_result
+                        or {}
+                    )
+
+                    st.session_state.itinerary_saved = (
+                        save_itinerary(
+                            session_id=session_id,
+                            route_records=route_records,
+                            nights_by_destination=nights_by_destination,
+                            pricing_mode=(
+                                pricing_details.get("pricing_mode")
+                                if pricing_details
+                                else "not_priced"
+                            ),
+                            pricing_details=pricing_details,
+                        )
+                    )
+
+                    if st.session_state.itinerary_saved:
+                        update_session_status(
+                            session_id,
+                            "itinerary_approved",
+                            completed=True,
+                        )
+                        st.session_state.database_last_error = None
+
+            except Exception as error:
+                record_database_error(
+                    "Saving itinerary",
+                    error,
+                )
+
     with back_column:
         if st.button(
             "Back to Recommendations",
             use_container_width=True,
         ):
             st.session_state.itinerary_approved = False
+            st.session_state.itinerary_saved = False
             move_to_stage(6)
 
     if st.session_state.itinerary_approved:
         st.success(
             "Itinerary approved. It is ready for coordinated "
-            "mock pricing and RouteStack sandbox integration."
+            "RouteStack pricing integration."
         )
+
+        if st.session_state.itinerary_saved:
+            st.caption("✓ This completed trip was saved anonymously.")
+        elif st.session_state.database_last_error:
+            st.warning(
+                "Your itinerary was created, but database logging "
+                "did not complete. The trip itself is still usable."
+            )
+
+        st.subheader("Help improve the recommendations")
+
+        with st.form("final_feedback_form"):
+            recommendation_accuracy = st.slider(
+                "How accurately did the destinations match your interests?",
+                min_value=1,
+                max_value=5,
+                value=4,
+            )
+
+            interface_ease = st.slider(
+                "How easy was the application to use?",
+                min_value=1,
+                max_value=5,
+                value=4,
+            )
+
+            would_use_response = st.radio(
+                "Would you use this tool to help plan a real trip?",
+                options=["Yes", "No"],
+                horizontal=True,
+            )
+
+            favorite_destination = st.selectbox(
+                "Which recommended destination interested you most?",
+                options=route_names,
+            )
+
+            feedback_comments = st.text_area(
+                "Optional comments",
+                placeholder=(
+                    "What worked well, or what should be improved?"
+                ),
+            )
+
+            feedback_submitted = st.form_submit_button(
+                "Submit Feedback",
+                type="primary",
+                use_container_width=True,
+            )
+
+        if feedback_submitted:
+            try:
+                session_id = (
+                    st.session_state.database_session_id
+                    or ensure_database_session()
+                )
+
+                if not session_id:
+                    raise RuntimeError(
+                        "No database session is available."
+                    )
+
+                st.session_state.feedback_saved = save_feedback(
+                    session_id=session_id,
+                    recommendation_accuracy=recommendation_accuracy,
+                    interface_ease=interface_ease,
+                    would_use_again=(would_use_response == "Yes"),
+                    favorite_destination=favorite_destination,
+                    comments=feedback_comments,
+                )
+
+                if st.session_state.feedback_saved:
+                    update_session_status(
+                        session_id,
+                        "completed_with_feedback",
+                        completed=True,
+                    )
+                    st.session_state.database_last_error = None
+                    st.success(
+                        "Your Feedback was saved, thank you for "
+                        "your help, from Dom"
+                    )
+
+            except Exception as error:
+                record_database_error("Saving feedback", error)
+                st.error(
+                    "Your feedback could not be saved, but your "
+                    "itinerary remains available."
+                )
