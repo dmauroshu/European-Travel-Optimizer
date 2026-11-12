@@ -3525,8 +3525,13 @@ elif st.session_state.stage == 7:
     approval_column, back_column = st.columns(2)
 
     with approval_column:
+        st.info(
+        "Final step: Your itinerary and results will not be "
+        "included in the capstone analysis until you click "
+        "'Approve and Submit Itinerary' below."
+        )
         if st.button(
-            "Approve This Itinerary",
+            "Approve and Submit Itinerary",
             type="primary",
             use_container_width=True,
         ):
@@ -3593,8 +3598,9 @@ elif st.session_state.stage == 7:
 
     if st.session_state.itinerary_approved:
         st.success(
-            "Itinerary approved. It is ready for coordinated "
-            "RouteStack pricing integration."
+        "Submission complete. Your itinerary has been securely "
+         "saved for the capstone analysis. Please complete the "
+        "feedback survey below."
         )
 
         if st.session_state.itinerary_saved:
