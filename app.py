@@ -3245,7 +3245,7 @@ elif st.session_state.stage == 7:
                             st.session_state.traveler_profile
                         ),
                         mode=pricing_mode,
-                        force_refresh=False,
+                        force_refresh=True,
                     )
                 )
 
