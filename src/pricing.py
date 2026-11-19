@@ -1741,13 +1741,40 @@ def generate_routestack_itinerary_pricing(
 
     for _, leg in ordered_legs.iterrows():
         try:
+            print(
+                "ROUTESTACK FLIGHT ATTEMPT | "
+                f"mode={mode} | "
+                f"leg={int(leg['leg_number'])} | "
+                f"route={leg['from_airport']}-"
+                f"{leg['to_airport']} | "
+                f"date={leg['departure_date']}",
+                flush=True,
+            )
             flight_result = search_routestack_flight(
                 leg,
                 travelers,
                 cabin_preference,
                 mode,
             )
+
+            print(
+                "ROUTESTACK FLIGHT SUCCESS | "
+                f"leg={int(leg['leg_number'])} | "
+                f"provider={flight_result.get('provider', 'unknown')} | "
+                f"offers={flight_result.get('offer_count', 0)} | "
+                f"price={flight_result.get('total_price', 'unknown')}",
+                flush=True,
+            )
         except (LookupError, RuntimeError) as error:
+            print(
+                "ROUTESTACK FLIGHT FALLBACK | "
+                f"leg={int(leg['leg_number'])} | "
+                f"route={leg['from_airport']}-"
+                f"{leg['to_airport']} | "
+                f"reason={type(error).__name__}: {error}",
+                flush=True,
+            )
+
             if mode != "sandbox":
                 raise RuntimeError(str(error)) from error
 
@@ -1762,6 +1789,15 @@ def generate_routestack_itinerary_pricing(
 
     for _, destination in ordered_itinerary.iterrows():
         try:
+            print(
+                "ROUTESTACK HOTEL ATTEMPT | "
+                f"mode={mode} | "
+                f"destination={destination['destination_name']} | "
+                f"check_in={destination['hotel_check_in']} | "
+                f"check_out={destination['hotel_check_out']}",
+                flush=True,
+            )
+
             hotel_result = search_routestack_hotel(
                 destination,
                 travelers,
@@ -1769,7 +1805,23 @@ def generate_routestack_itinerary_pricing(
             )
             hotel_result["pricing_source"] = "routestack"
             hotel_result["is_estimated"] = False
+
+            print(
+                "ROUTESTACK HOTEL SUCCESS | "
+                f"destination={destination['destination_name']} | "
+                f"provider={hotel_result.get('provider', 'unknown')} | "
+                f"offers={hotel_result.get('offer_count', 0)} | "
+                f"price={hotel_result.get('total_price', 'unknown')}",
+                flush=True,
+            )
         except RuntimeError as error:
+            print(
+                "ROUTESTACK HOTEL FALLBACK | "
+                f"destination={destination['destination_name']} | "
+                f"reason={type(error).__name__}: {error}",
+                flush=True,
+            )
+
             if mode != "sandbox":
                 raise
 
