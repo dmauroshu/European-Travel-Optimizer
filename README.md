@@ -1,6 +1,6 @@
 # EuroMizer
 
-## AI-Powered European Travel Recommendation and Route Optimization
+## European Travel Recommendation and Route Optimization
 
 **Created by Dominic Mauro**  
 **Data Analytics Student, Seton Hill University**
